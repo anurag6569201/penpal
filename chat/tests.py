@@ -3676,4 +3676,36 @@ class ProductionHardeningTests(GeminiTestCase):
         self.assertEqual(traced["kind"], "strokes")
         self.assertTrue(traced["strokes"])
 
+    def test_penpal_access_token_alias_populates_penpal_tokens(self):
+        from .config import extract_env_dict
+
+        bound = extract_env_dict({"PENPAL_ACCESS_TOKEN": "tok-a, tok-b"})
+        self.assertEqual(bound["PENPAL_TOKENS"], {"tok-a", "tok-b"})
+        self.assertFalse(bound["PENPAL_DEV"])
+
+    @override_settings(GEMINI_API_KEY="AIzaTestKey1234567890")
+    def test_gemini_client_pins_v1beta_api_version(self):
+        captured: dict[str, Any] = {}
+
+        def fake_client(**kwargs):
+            captured.update(kwargs)
+            return "ok"
+
+        with patch.object(gemini.genai, "Client", side_effect=fake_client):
+            self.assertEqual(gemini._client(), "ok")
+
+        http_opts = captured["http_options"]
+        version = getattr(http_opts, "api_version", None) or http_opts.get("api_version")
+        self.assertEqual(version, "v1beta")
+
+    def test_sse_line_decoder_accepts_pyodide_memoryview_chunks(self):
+        from google.genai import _api_client  # type: ignore[attr-defined]
+
+        decoder = _api_client._SseLineDecoder()
+        lines = decoder.decode(memoryview(b'data: {"ok": true}\r\n\r\n'))
+        self.assertEqual(lines, ['data: {"ok": true}', ""])
+
+
+
+
 

@@ -54,6 +54,7 @@ struct PenpalControlBar: View {
     @ObservedObject var settings: HandwritingSettings
     var activityPhase: InkThinkingIndicator.Phase?
     var statusText: String?
+    var hasPendingInk: Bool = false
     var isVoiceListening: Bool = false
     var rulerActive: Bool = false
     var smartShapesActive: Bool = false
@@ -63,6 +64,8 @@ struct PenpalControlBar: View {
     var onPlotGraph: () -> Void = {}
     var onToggleRuler: () -> Void = {}
     var onToggleSmartShapes: () -> Void = {}
+    var onToggleVoice: () -> Void = {}
+    var onToggleAutoFlow: () -> Void = {}
     var onStopVoice: () -> Void = {}
     var onVisionCamera: () -> Void
     var onVisionPhoto: () -> Void
@@ -87,6 +90,18 @@ struct PenpalControlBar: View {
     private var selectedCapability: (tag: String, title: String, icon: String) {
         PenpalControlOptions.capabilities.first { $0.tag == settings.capability }
             ?? PenpalControlOptions.capabilities[0]
+    }
+
+    private var supportsAutoFlow: Bool {
+        PenpalInteractionPolicy.supportsAutoFlow(capability: settings.capability)
+    }
+
+    private var primaryActionTitle: String {
+        PenpalInteractionPolicy.actionTitle(for: settings.capability)
+    }
+
+    private var primaryActionIcon: String {
+        PenpalInteractionPolicy.actionIcon(for: settings.capability)
     }
 
     private var hasSecondaryControls: Bool {
@@ -194,20 +209,44 @@ struct PenpalControlBar: View {
                 TourEventBus.shared.emit(.askTapped)
                 onAsk()
             } label: {
-                Label(isMathematician ? "Solve" : "Ask Penpal", systemImage: "sparkle")
+                Label(primaryActionTitle, systemImage: primaryActionIcon)
                     .padding(.horizontal, 12)
                     .frame(height: 36)
-                    .foregroundStyle(Pen.onAccent)
-                    .background(Pen.inkAccent, in: Capsule())
+                    .foregroundStyle(hasPendingInk ? Pen.onAccent : Pen.inkAccent)
+                    .background(
+                        hasPendingInk ? Pen.inkAccent : Pen.accentWash,
+                        in: Capsule()
+                    )
                     .frame(height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(activityPhase != nil)
-            .accessibilityLabel(isMathematician ? "Solve with Penpal" : "Ask Penpal")
-            .accessibilityHint("Sends the new handwriting. You can also draw a box around a question.")
+            .accessibilityLabel("\(primaryActionTitle) with Penpal")
+            .accessibilityHint("Sends your new handwriting. You can also tap the pill beside your ink or draw a box around any note.")
             .id(TourAnchorID.ask)
             .tourAnchor(.ask)
+
+            if supportsAutoFlow {
+                Button(action: onToggleAutoFlow) {
+                    Label("Auto", systemImage: settings.autoReplyInConversation ? "bolt.fill" : "bolt")
+                        .font(.footnote.weight(.medium))
+                        .padding(.horizontal, 9)
+                        .frame(height: 34)
+                        .foregroundStyle(settings.autoReplyInConversation ? Pen.inkAccent : Pen.inkFaded)
+                        .background(
+                            settings.autoReplyInConversation ? Pen.accentWash : Color.clear,
+                            in: Capsule()
+                        )
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(activityPhase != nil)
+                .accessibilityLabel("Auto-reply in conversation")
+                .accessibilityValue(settings.autoReplyInConversation ? "On" : "Off")
+                .accessibilityHint("Automatically replies after a calm pause with a countdown you can cancel by writing")
+            }
 
             if isMathematician {
                 Button(action: onCheckWork) {
@@ -226,6 +265,23 @@ struct PenpalControlBar: View {
 
                 mathQuickToolsMenu
             }
+
+            Button(action: onToggleVoice) {
+                Image(systemName: isVoiceListening ? "mic.fill" : "mic")
+                    .font(.body)
+                    .foregroundStyle(isVoiceListening ? Pen.inkAccent : Pen.inkPrimary)
+                    .frame(width: 36, height: 36)
+                    .background(
+                        isVoiceListening ? Pen.accentWash : Color.clear,
+                        in: Circle()
+                    )
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(activityPhase != nil && !isVoiceListening)
+            .accessibilityLabel(isVoiceListening ? "Stop voice input" : "Speak to Penpal")
+            .accessibilityHint("Dictate a question or follow-up directly to Penpal")
 
             Menu {
                 Button("Take Photo", systemImage: "camera") {

@@ -125,11 +125,11 @@ struct TourStep: Identifiable, Equatable {
         TourStep(
             id: "ask",
             anchor: .ask,
-            title: "Ask when you are ready",
-            body: "Write a question, then tap Ask Penpal. A pause never sends unfinished thoughts; you stay in control.",
+            title: "Ask right where you write",
+            body: "Write a question or equation and a quiet pill floats right beside your ink — tap it without leaving the page, turn on Auto for live conversation, or use this dock button anytime.",
             prepare: [.penpal(true)],
             advance: .eventOrNext(.askTapped),
-            tryItPrompt: "Write a short question and tap Ask, or tap Next"
+            tryItPrompt: "Write a short question and tap the pill beside it (or Ask), or tap Next"
         ),
         TourStep(
             id: "box_gesture",

@@ -78,8 +78,26 @@ final class HandwritingSettings: ObservableObject {
     @Published var replyFontName: String { didSet { save() } }
     /// Django brain base URL, e.g. http://127.0.0.1:8000
     @Published var apiBaseURL: String { didSet { save() } }
-    /// When on, typed messages go to Gemini via Django.
+    /// When on, prompts go to Penpal Cloud Brain (Google Gemini) once consented.
     @Published var useBrain: Bool { didSet { save() } }
+    /// Explicit user consent to share submitted prompts/images with Penpal's
+    /// server and Google Gemini (App Store Guidelines 5.1.1(i) & 5.1.2(i)).
+    @Published var aiCloudConsentGranted: Bool { didSet { save() } }
+
+    /// True only when Cloud AI is both turned on AND explicitly consented to.
+    var isCloudAIAuthorized: Bool {
+        useBrain && aiCloudConsentGranted
+    }
+
+    func grantCloudAIConsent() {
+        aiCloudConsentGranted = true
+        useBrain = true
+    }
+
+    func revokeCloudAIConsent() {
+        aiCloudConsentGranted = false
+        useBrain = false
+    }
     /// What Penpal IS right now: companion, mathematician, interactive,
     /// illustrator, language partner, or debate partner.
     @Published var capability: String { didSet { save() } }
@@ -96,6 +114,13 @@ final class HandwritingSettings: ObservableObject {
     /// Show the "5 × 5 — Solve" confirmation chip before computing, so a
     /// misread never becomes a wrong answer. Off = solve immediately.
     @Published var confirmBeforeSolving: Bool { didSet { save() } }
+    /// Float a quiet in-place action pill right beside questions, equations,
+    /// and prompts so users can trigger Penpal at the pen tip without reaching
+    /// for the bottom dock.
+    @Published var showInlinePromptChip: Bool { didSet { save() } }
+    /// In conversational modes (Companion, Language Partner, Debate Partner),
+    /// automatically reply after a calm, abortable countdown right beside ink.
+    @Published var autoReplyInConversation: Bool { didSet { save() } }
 
     private init(defaults: UserDefaults = .standard) {
         let savedMode = defaults.string(forKey: "penpal.settings.sizeMode")
@@ -170,6 +195,7 @@ final class HandwritingSettings: ObservableObject {
             upgradedToBundledCloud = false
         }
         useBrain = defaults.object(forKey: "penpal.settings.useBrain") as? Bool ?? true
+        aiCloudConsentGranted = defaults.bool(forKey: "penpal.settings.aiCloudConsent.v1")
         capability = defaults.string(forKey: "penpal.settings.capability") ?? "companion"
         targetLanguage = defaults.string(forKey: "penpal.settings.targetLanguage") ?? "es-ES"
         companionMood = defaults.string(forKey: "penpal.settings.companionMood") ?? "warm"
@@ -179,6 +205,8 @@ final class HandwritingSettings: ObservableObject {
             forKey: "penpal.settings.illustratorQuality"
         ) ?? "detailed"
         confirmBeforeSolving = defaults.object(forKey: "penpal.settings.confirmSolve") as? Bool ?? true
+        showInlinePromptChip = defaults.object(forKey: "penpal.settings.showInlinePromptChip") as? Bool ?? true
+        autoReplyInConversation = defaults.object(forKey: "penpal.settings.autoReplyInConversation") as? Bool ?? false
         if needsDefaultMigration || upgradedToBundledCloud { save() }
     }
 
@@ -271,6 +299,7 @@ final class HandwritingSettings: ObservableObject {
         d.set(replyFontName, forKey: "penpal.settings.replyFont")
         d.set(apiBaseURL, forKey: "penpal.settings.apiBaseURL")
         d.set(useBrain, forKey: "penpal.settings.useBrain")
+        d.set(aiCloudConsentGranted, forKey: "penpal.settings.aiCloudConsent.v1")
         d.set(capability, forKey: "penpal.settings.capability")
         d.set(targetLanguage, forKey: "penpal.settings.targetLanguage")
         d.set(companionMood, forKey: "penpal.settings.companionMood")
@@ -278,6 +307,8 @@ final class HandwritingSettings: ObservableObject {
         d.set(mathDetail, forKey: "penpal.settings.mathDetail")
         d.set(illustratorQuality, forKey: "penpal.settings.illustratorQuality")
         d.set(confirmBeforeSolving, forKey: "penpal.settings.confirmSolve")
+        d.set(showInlinePromptChip, forKey: "penpal.settings.showInlinePromptChip")
+        d.set(autoReplyInConversation, forKey: "penpal.settings.autoReplyInConversation")
     }
 }
 

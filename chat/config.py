@@ -106,6 +106,8 @@ def extract_env_dict(env: Any) -> dict[str, Any]:
         val = _read_attr_or_key(env, k)
         if val is None and k == "ILLUSTRATOR_TRACE_ENABLED":
             val = _read_attr_or_key(env, "ILLUSTRATOR_TRACE")
+        if (val is None or str(val).strip() == "") and k == "PENPAL_TOKENS":
+            val = _read_attr_or_key(env, "PENPAL_ACCESS_TOKEN")
         if val is not None:
             coerced = _coerce(k, val)
             if coerced is not None:

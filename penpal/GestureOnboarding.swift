@@ -88,9 +88,9 @@ struct BoxGestureHint: View {
     /// Sample ink shown inside the dashed box.
     var sample: String = "3x + 5 = 17"
     /// One or two lines explaining what boxing does in the current mode.
-    var message: String = "Write a question, then tap Ask\nor box it."
+    var message: String = "Write a question — tap the pill beside it,\nbox any note, or tap Ask."
     var accessibilityHint: String =
-        "Tip: write a question, then tap Ask or box it"
+        "Tip: write a question, tap the pill beside your ink, or draw a box around it"
     var onDismiss: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

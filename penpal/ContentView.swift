@@ -31,10 +31,12 @@ struct MagicPaper: UIViewRepresentable {
         InteractivePermissionPrompt,
         @escaping (InteractivePermissionDecision) -> Void
     ) -> Void
+    var onCloudAIConsentRequest: (@escaping (Bool) -> Void) -> Void
     var onDrawingChange: (PKDrawing) -> Void
     var onUndoRedoChange: (Bool, Bool) -> Void
     var onGestureFeedback: (MagicPaperView.GestureFeedback) -> Void
     var onPlottableFunctionChange: (String?) -> Void
+    var onPendingInkChange: (Bool) -> Void
     var onTypedTextsChange: ([TypedNoteText]) -> Void
     var onReplyInksChange: ([ReplyInk]) -> Void
     var onCodeBlocksChange: ([CodeBlock]) -> Void
@@ -70,10 +72,12 @@ struct MagicPaper: UIViewRepresentable {
         view.onReadingChange = onReadingChange
         view.onStatus = onStatus
         view.onInteractivePermissionRequest = onInteractivePermissionRequest
+        view.onCloudAIConsentRequest = onCloudAIConsentRequest
         view.onDrawingChange = onDrawingChange
         view.onUndoRedoChange = onUndoRedoChange
         view.onGestureFeedback = onGestureFeedback
         view.onPlottableFunctionChange = onPlottableFunctionChange
+        view.onPendingInkChange = onPendingInkChange
         view.onTypedTextsChange = onTypedTextsChange
         view.onReplyInksChange = onReplyInksChange
         view.onCodeBlocksChange = onCodeBlocksChange
@@ -146,10 +150,17 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var showPrefer = false
     @State private var showMathChips = false
-    @State private var statusMessage = ""
-    @State private var showStatus = false
+    @State private var hasPendingInk = false
+    @State private var statusNotice: (id: UUID, message: String)?
     @State private var activePermission: PendingInteractivePermission?
     @State private var permissionQueue: [PendingInteractivePermission] = []
+    @State private var showAIConsent = false
+    @State private var pendingAIConsentCompletions: [(Bool) -> Void] = []
+    @State private var incomingBackupURL: URL?
+    @State private var showIncomingBackupConfirm = false
+    @State private var incomingGlyphURL: URL?
+    @State private var showIncomingGlyphChoices = false
+    @State private var showIncomingGlyphReplaceConfirm = false
     @State private var showShare = false
     @State private var shareItems: [Any] = []
     @State private var isPreparingShare = false
@@ -298,6 +309,10 @@ struct ContentView: View {
                     gestureFeedbackPill(feedback)
                         .id(feedback.id)
                         .transition(.move(edge: .top).combined(with: .opacity))
+                } else if let notice = statusNotice {
+                    statusNoticePill(notice.message)
+                        .id(notice.id)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
             .zIndex(2)
@@ -338,6 +353,7 @@ struct ContentView: View {
         .animation(reduceMotion ? nil : Pen.spring, value: workspaceNotice?.id)
         .animation(reduceMotion ? nil : Pen.spring, value: showPrefer)
         .animation(reduceMotion ? nil : Pen.spring, value: gestureFeedback?.id)
+        .animation(reduceMotion ? nil : Pen.spring, value: statusNotice?.id)
         .onAppear(perform: handleAppear)
         .onOpenURL(perform: handleOpenURL)
         .onChange(of: store.isLoading) { _, loading in
@@ -371,8 +387,7 @@ struct ContentView: View {
         }
         .onChange(of: voice.errorMessage) { _, message in
             guard let message, !message.isEmpty else { return }
-            statusMessage = message
-            showStatus = true
+            presentStatus(message)
         }
         .sheet(isPresented: $showTraining) {
             CalibrationView(
@@ -395,8 +410,7 @@ struct ContentView: View {
             PenpalSettingsView(
                 settings: settings,
                 onStatus: { message in
-                    statusMessage = message
-                    showStatus = true
+                    presentStatus(message)
                 },
                 tourMode: tour.isActive && tour.currentStep.id == "settings",
                 onTourContinue: {
@@ -425,6 +439,31 @@ struct ContentView: View {
                 }
             }
         }
+        .modifier(ConsentAndImportModifiers(
+            settings: settings,
+            showAIConsent: $showAIConsent,
+            hasPendingConsentCallbacks: { !pendingAIConsentCompletions.isEmpty },
+            onAllowConsent: {
+                settings.grantCloudAIConsent()
+                resolveCloudAIConsent(granted: true)
+            },
+            onDeclineConsent: {
+                settings.useBrain = false
+                resolveCloudAIConsent(granted: false)
+                presentStatus("Offline mode — on-device \"=\" math and notes stay on this device.")
+            },
+            onConsentDisappear: {
+                resolveCloudAIConsent(granted: settings.isCloudAIAuthorized)
+            },
+            showIncomingBackupConfirm: $showIncomingBackupConfirm,
+            showIncomingGlyphChoices: $showIncomingGlyphChoices,
+            showIncomingGlyphReplaceConfirm: $showIncomingGlyphReplaceConfirm,
+            onRestoreBackup: restoreIncomingNotebookBackup,
+            onCancelBackup: clearIncomingBackupURL,
+            onImportGlyphNew: importIncomingGlyphAsNewHand,
+            onImportGlyphReplace: importIncomingGlyphReplacingActive,
+            onCancelGlyph: clearIncomingGlyphURL
+        ))
         .sheet(item: studioSheetItem) { block in
             BlockStudioView(block: block, expanded: $studioFullScreen, onSave: studioSave)
                 .presentationBackground(Pen.paper)
@@ -449,8 +488,6 @@ struct ContentView: View {
             store: store,
             proxy: proxy,
             titleText: $titleText,
-            showStatus: $showStatus,
-            statusMessage: statusMessage,
             showPlotSheet: $showPlotSheet,
             plotExpressionDraft: $plotExpressionDraft,
             showQuickRenameNote: $showQuickRenameNote,
@@ -519,14 +556,120 @@ struct ContentView: View {
     }
 
     private func handleOpenURL(_ url: URL) {
-        guard url.scheme == "penpal" else { return }
-        Task { @MainActor in
-            await store.waitUntilLoaded()
-            if url.host == "tour" {
+        switch PenpalDocumentImport.classify(url) {
+        case .tour:
+            Task { @MainActor in
+                await store.waitUntilLoaded()
                 tour.start(fromBeginning: true)
-            } else if url.host == "workspace" {
+            }
+
+        case .workspace:
+            Task { @MainActor in
+                await store.waitUntilLoaded()
                 store.openWorkspace()
             }
+
+        case .notebookBackup(let fileURL):
+            do {
+                let staged = try PenpalDocumentImport.stagingCopy(
+                    of: fileURL,
+                    defaultExtension: PenpalDocumentImport.notebookBackupExtension
+                )
+                clearIncomingBackupURL()
+                incomingBackupURL = staged
+                Task { @MainActor in
+                    await store.waitUntilLoaded()
+                    showIncomingBackupConfirm = true
+                }
+            } catch {
+                presentStatus("Couldn’t open that notebook backup.")
+            }
+
+        case .glyphBank(let fileURL):
+            do {
+                let staged = try PenpalDocumentImport.stagingCopy(
+                    of: fileURL,
+                    defaultExtension: PenpalDocumentImport.glyphBankExtension
+                )
+                clearIncomingGlyphURL()
+                incomingGlyphURL = staged
+                showIncomingGlyphChoices = true
+            } catch {
+                presentStatus("Couldn’t open that handwriting file.")
+            }
+
+        case .unsupported:
+            break
+        }
+    }
+
+    private func requestCloudAIConsent(completion: @escaping (Bool) -> Void) {
+        if settings.aiCloudConsentGranted {
+            completion(settings.isCloudAIAuthorized)
+            return
+        }
+        pendingAIConsentCompletions.append(completion)
+        if !showAIConsent {
+            showAIConsent = true
+        }
+    }
+
+    private func resolveCloudAIConsent(granted: Bool) {
+        showAIConsent = false
+        let callbacks = pendingAIConsentCompletions
+        pendingAIConsentCompletions.removeAll()
+        for callback in callbacks {
+            callback(granted)
+        }
+        if granted {
+            Outbox.shared.drain(settings: settings)
+        }
+    }
+
+    private func clearIncomingBackupURL() {
+        if let url = incomingBackupURL {
+            try? FileManager.default.removeItem(at: url)
+            incomingBackupURL = nil
+        }
+    }
+
+    private func clearIncomingGlyphURL() {
+        if let url = incomingGlyphURL {
+            try? FileManager.default.removeItem(at: url)
+            incomingGlyphURL = nil
+        }
+    }
+
+    private func restoreIncomingNotebookBackup() {
+        guard let url = incomingBackupURL else { return }
+        defer { clearIncomingBackupURL() }
+        do {
+            let summary = try store.restoreNotebookBackup(from: url)
+            presentStatus(PenpalDocumentImport.formatRestoreSummary(summary))
+        } catch {
+            presentStatus("Couldn’t restore that notebook backup.")
+        }
+    }
+
+    private func importIncomingGlyphAsNewHand() {
+        guard let url = incomingGlyphURL else { return }
+        defer { clearIncomingGlyphURL() }
+        do {
+            let profile = try HandProfiles.shared.importGlyphBank(from: url, named: "")
+            presentStatus("Imported “\(profile.name)” — \(PersonalFontStore.shared.trainingSummary).")
+        } catch {
+            presentStatus("Couldn’t import that handwriting file.")
+        }
+    }
+
+    private func importIncomingGlyphReplacingActive() {
+        guard let url = incomingGlyphURL else { return }
+        defer { clearIncomingGlyphURL() }
+        do {
+            try PersonalFontStore.shared.installGlyphBank(from: url)
+            presentStatus("Replaced “\(HandProfiles.shared.active?.name ?? "hand")” — \(PersonalFontStore.shared.trainingSummary).")
+        } catch {
+            presentStatus("Couldn’t import that handwriting file.")
         }
     }
 
@@ -552,12 +695,14 @@ struct ContentView: View {
                 hasInk: !(store.selectedNote?.drawing.strokes.isEmpty ?? true))
         } else {
             showMathChips = false
+            proxy.view?.dismissPromptChip(animated: false, snooze: false)
             onboarding.dismiss()
         }
     }
 
     private func handleCapabilityChange() {
         showMathChips = false
+        proxy.view?.dismissPromptChip(animated: true, snooze: false)
         if penpalOn {
             onboarding.offerIfAppropriate(
                 penpalOn: true,
@@ -622,6 +767,7 @@ struct ContentView: View {
                             settings: settings,
                             activityPhase: penpalActivityPhase,
                             statusText: penpalStatusText,
+                            hasPendingInk: hasPendingInk,
                             isVoiceListening: voice.isListening,
                             rulerActive: rulerActive,
                             smartShapesActive: smartShapesOn,
@@ -637,6 +783,8 @@ struct ContentView: View {
                                 proxy.view?.setRulerActive(rulerActive)
                             },
                             onToggleSmartShapes: toggleSmartShapesMode,
+                            onToggleVoice: toggleVoiceInput,
+                            onToggleAutoFlow: toggleAutoFlow,
                             onStopVoice: {
                                 voice.stop()
                             },
@@ -1025,6 +1173,88 @@ struct ContentView: View {
         }
     }
 
+    private func statusNoticePill(_ message: String) -> some View {
+        Button {
+            withAnimation(reduceMotion ? nil : Pen.spring) {
+                statusNotice = nil
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Pen.inkAccent)
+                Text(message)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Pen.inkPrimary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(3)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .frame(maxWidth: min(440, max(240, windowSize.width - 32)))
+            .background(Pen.paperRaised, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Pen.inkAccent.opacity(0.20), lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(0.10), radius: 10, y: 4)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(message)
+        .accessibilityHint("Tap to dismiss")
+    }
+
+    /// Shows a calm, non-blocking notice banner that never steals focus from
+    /// Apple Pencil (replacing the legacy blocking system alert).
+    private func presentStatus(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            withAnimation(reduceMotion ? nil : Pen.spring) {
+                statusNotice = nil
+            }
+            return
+        }
+        let notice = (id: UUID(), message: trimmed)
+        withAnimation(reduceMotion ? nil : Pen.spring) {
+            statusNotice = notice
+        }
+        UIAccessibility.post(notification: .announcement, argument: trimmed)
+        let linger = min(5.2, max(2.8, Double(trimmed.count) * 0.055))
+        DispatchQueue.main.asyncAfter(deadline: .now() + linger) {
+            guard statusNotice?.id == notice.id else { return }
+            withAnimation(reduceMotion ? nil : Pen.spring) {
+                statusNotice = nil
+            }
+        }
+    }
+
+    private func toggleAutoFlow() {
+        Pen.tapHaptic()
+        settings.autoReplyInConversation.toggle()
+        proxy.view?.dismissPromptChip(animated: true, snooze: false)
+        showGestureFeedback(MagicPaperView.GestureFeedback(
+            icon: settings.autoReplyInConversation ? "bolt.fill" : "bolt.slash",
+            message: settings.autoReplyInConversation
+                ? "Auto-reply On · Replies after a calm pause"
+                : "Auto-reply Off · Tap beside your ink or Ask",
+            didPerform: settings.autoReplyInConversation
+        ))
+    }
+
+    private func toggleVoiceInput() {
+        if voice.isListening {
+            voice.stop()
+        } else {
+            withAnimation(reduceMotion ? nil : Pen.spring) { penpalOn = true }
+            voice.start(
+                locale: isLanguagePartner ? settings.targetLanguage : nil,
+                convertMath: isMathematician
+            ) { spoken in
+                proxy.view?.sendTextMessage(spoken)
+            }
+        }
+    }
+
     private func toggleSmartShapesMode() {
         Pen.tapHaptic()
         smartShapesOn.toggle()
@@ -1289,17 +1519,17 @@ struct ContentView: View {
     private var boxHintMessage: String {
         switch settings.capability {
         case "illustrator":
-            "Write what to draw, then tap Ask\nor box it."
+            "Write what to draw — tap Sketch beside it,\nor draw a box around it."
         case "interactive":
-            "Write a request, then tap Ask\nor box it."
+            "Write a request — tap Build beside it,\nor draw a box around it."
         case "mathematician":
-            "Write a problem, then tap Ask\nor box it."
+            "Write a problem — tap Solve beside it,\nor draw a box around it."
         case "debate":
-            "Write a claim, then tap Ask\nor box it."
+            "Write a claim — tap Counter beside it,\nor turn on Auto for live sparring."
         case "arranger":
-            "Write a topic and Penpal will\nlay out the whole page."
+            "Write a topic — tap Compose beside it,\nor box it to lay out the page."
         default:
-            "Write a question, then tap Ask\nor box it."
+            "Write a question — tap the pill beside it,\nbox any note, or turn on Auto."
         }
     }
 
@@ -1453,13 +1683,18 @@ struct ContentView: View {
                 onThinkingChange: { isThinking = $0 },
                 onReadingChange: { isReading = $0 },
                 onStatus: { message in
-                    guard !message.isEmpty else { return }
-                    statusMessage = message
-                    showStatus = true
+                    if message.isEmpty {
+                        presentStatus("")
+                        return
+                    }
+                    presentStatus(message)
                     isThinking = false
                 },
                 onInteractivePermissionRequest: { prompt, completion in
                     enqueuePermission(prompt, completion: completion)
+                },
+                onCloudAIConsentRequest: { completion in
+                    requestCloudAIConsent(completion: completion)
                 },
                 onDrawingChange: { drawing in
                     store.updateSelectedDrawing(drawing)
@@ -1473,6 +1708,9 @@ struct ContentView: View {
                 },
                 onPlottableFunctionChange: { body in
                     lastPlottableFunction = body
+                },
+                onPendingInkChange: { pending in
+                    hasPendingInk = pending
                 },
                 onTypedTextsChange: { texts in
                     store.updateSelectedTypedTexts(texts)
@@ -1576,6 +1814,16 @@ struct ContentView: View {
         guard !isGeneratingPractice,
               let targetNoteID = store.selectedNoteID,
               let weakness = planner.due.first else { return }
+        guard settings.useBrain else {
+            presentStatus("Practice generation needs Penpal Cloud Brain — enable it in Settings → Behavior.")
+            return
+        }
+        if !settings.aiCloudConsentGranted {
+            requestCloudAIConsent { granted in
+                if granted { startPractice() }
+            }
+            return
+        }
         isGeneratingPractice = true
         let operationID = beginLoadingOperation("Preparing a practice problem…")
         Task { @MainActor in
@@ -1600,16 +1848,15 @@ struct ContentView: View {
                     planner.recordPractice(weakness.id, wasCorrect: wasCorrect)
                     paper?.onWorkMarked = nil
                     practiceInProgress = nil
-                    statusMessage = wasCorrect
-                        ? "Got it. I'll bring this back in a while to make sure it stuck."
-                        : "No problem — I'll show you this one again tomorrow."
-                    showStatus = true
+                    presentStatus(
+                        wasCorrect
+                            ? "Got it. I'll bring this back in a while to make sure it stuck."
+                            : "No problem — I'll show you this one again tomorrow."
+                    )
                 }
-                statusMessage = "Work it through, then use Check My Working."
-                showStatus = true
+                presentStatus("Work it through, then double-underline or tap Check.")
             } catch {
-                statusMessage = PenpalError.message(for: error)
-                showStatus = true
+                presentStatus(PenpalError.message(for: error))
             }
         }
     }
@@ -1622,8 +1869,7 @@ struct ContentView: View {
 
     private func addWritingSpace() {
         guard let paper = proxy.view else {
-            statusMessage = "The workspace is still opening. Try again in a moment."
-            showStatus = true
+            presentStatus("The workspace is still opening. Try again in a moment.")
             return
         }
 
@@ -1801,10 +2047,11 @@ struct ContentView: View {
 
             isPreparingShare = false
             guard !items.isEmpty else {
-                statusMessage = (drawingData.isEmpty && typedTexts.isEmpty && replyInks.isEmpty)
-                    ? "Nothing to share yet."
-                    : "Couldn't prepare this note to share."
-                showStatus = true
+                presentStatus(
+                    (drawingData.isEmpty && typedTexts.isEmpty && replyInks.isEmpty)
+                        ? "Nothing to share yet."
+                        : "Couldn't prepare this note to share."
+                )
                 return
             }
             shareItems = items
@@ -1835,8 +2082,7 @@ struct ContentView: View {
             data = try? await item.loadTransferable(type: PhotoData.self)?.data
         }
         guard let data, let image = UIImage(data: data) else {
-            statusMessage = "Couldn't read that photo."
-            showStatus = true
+            presentStatus("Couldn't read that photo.")
             return
         }
         proxy.view?.respondToExternalPhoto(image)
@@ -1858,8 +2104,7 @@ struct ContentView: View {
             data = try? await item.loadTransferable(type: PhotoData.self)?.data
         }
         guard let data, let image = UIImage(data: data) else {
-            statusMessage = "Couldn't read that photo."
-            showStatus = true
+            presentStatus("Couldn't read that photo.")
             return
         }
         proxy.view?.importPhotoPage(image)
@@ -1875,18 +2120,15 @@ struct ContentView: View {
             if let data = try await item.loadTransferable(type: Data.self) {
                 if insertImageAttachment(data) { return }
             }
-            statusMessage = "Couldn't add photo."
-            showStatus = true
+            presentStatus("Couldn't add photo.")
         } catch {
             // Fallback: try raw image data via Transferable image representation.
             if let data = try? await item.loadTransferable(type: PhotoData.self)?.data {
                 if !insertImageAttachment(data) {
-                    statusMessage = "Couldn't add photo."
-                    showStatus = true
+                    presentStatus("Couldn't add photo.")
                 }
             } else {
-                statusMessage = "Couldn't add photo."
-                showStatus = true
+                presentStatus("Couldn't add photo.")
             }
         }
     }
@@ -1915,17 +2157,7 @@ struct ContentView: View {
             }
             Button(voiceActionTitle,
                    systemImage: voice.isListening ? "stop.circle" : "mic") {
-                if voice.isListening {
-                    voice.stop()
-                } else {
-                    withAnimation(reduceMotion ? nil : Pen.spring) { penpalOn = true }
-                    voice.start(
-                        locale: isLanguagePartner ? settings.targetLanguage : nil,
-                        convertMath: isMathematician
-                    ) { spoken in
-                        proxy.view?.sendTextMessage(spoken)
-                    }
-                }
+                toggleVoiceInput()
             }
             Divider()
             Button("Undo (2-Finger Tap)", systemImage: "arrow.uturn.backward") {
@@ -1988,14 +2220,78 @@ struct ContentView: View {
     }
 }
 
+// MARK: - AI Consent & Incoming Document Modifiers
+
+private struct ConsentAndImportModifiers: ViewModifier {
+    @ObservedObject var settings: HandwritingSettings
+    @Binding var showAIConsent: Bool
+    let hasPendingConsentCallbacks: () -> Bool
+    let onAllowConsent: () -> Void
+    let onDeclineConsent: () -> Void
+    let onConsentDisappear: () -> Void
+    @Binding var showIncomingBackupConfirm: Bool
+    @Binding var showIncomingGlyphChoices: Bool
+    @Binding var showIncomingGlyphReplaceConfirm: Bool
+    let onRestoreBackup: () -> Void
+    let onCancelBackup: () -> Void
+    let onImportGlyphNew: () -> Void
+    let onImportGlyphReplace: () -> Void
+    let onCancelGlyph: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $showAIConsent) {
+                AIConsentView(onAllow: onAllowConsent, onDecline: onDeclineConsent)
+                    .presentationDetents([.medium, .large])
+                    .presentationBackground(Pen.paper)
+                    .onDisappear {
+                        if hasPendingConsentCallbacks() {
+                            onConsentDisappear()
+                        }
+                    }
+            }
+            .confirmationDialog(
+                "Restore notebook backup?",
+                isPresented: $showIncomingBackupConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Merge backup", action: onRestoreBackup)
+                Button("Cancel", role: .cancel, action: onCancelBackup)
+            } message: {
+                Text("This adds notes that aren’t already on this device. It never replaces or deletes your current notes.")
+            }
+            .confirmationDialog(
+                "Import handwriting?",
+                isPresented: $showIncomingGlyphChoices,
+                titleVisibility: .visible
+            ) {
+                Button("Add as new hand", action: onImportGlyphNew)
+                Button("Replace “\(HandProfiles.shared.active?.name ?? "active hand")”", role: .destructive) {
+                    showIncomingGlyphReplaceConfirm = true
+                }
+                Button("Cancel", role: .cancel, action: onCancelGlyph)
+            } message: {
+                Text("Choose whether to add this handwriting bank as a new profile or replace your active hand.")
+            }
+            .confirmationDialog(
+                "Replace “\(HandProfiles.shared.active?.name ?? "this hand")”?",
+                isPresented: $showIncomingGlyphReplaceConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Replace training", role: .destructive, action: onImportGlyphReplace)
+                Button("Cancel", role: .cancel, action: onCancelGlyph)
+            } message: {
+                Text("The letters trained on this hand will be overwritten. Your notes are not affected.")
+            }
+    }
+}
+
 // MARK: - Quick Note & Math Alerts
 
 private struct QuickNoteAndMathModifiers<MoveContent: View>: ViewModifier {
     @ObservedObject var store: NotesStore
     let proxy: PaperProxy
     @Binding var titleText: String
-    @Binding var showStatus: Bool
-    let statusMessage: String
     @Binding var showPlotSheet: Bool
     @Binding var plotExpressionDraft: String
     @Binding var showQuickRenameNote: Bool
@@ -2007,11 +2303,6 @@ private struct QuickNoteAndMathModifiers<MoveContent: View>: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .alert("Penpal", isPresented: $showStatus) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(statusMessage)
-            }
             .alert("Plot a Function", isPresented: $showPlotSheet) {
                 TextField("e.g. x^2 - 4, sin(x), 1/x", text: $plotExpressionDraft)
                     .textInputAutocapitalization(.never)

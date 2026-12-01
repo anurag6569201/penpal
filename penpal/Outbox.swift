@@ -143,13 +143,13 @@ final class Outbox: ObservableObject {
     /// Try everything waiting, oldest first, one at a time.
     func drain(settings: HandwritingSettings? = nil) {
         let settings = settings ?? .shared
-        guard !isDraining, isOnline, !pending.isEmpty else { return }
+        guard !isDraining, isOnline, !pending.isEmpty, settings.isCloudAIAuthorized else { return }
         isDraining = true
 
         Task { @MainActor in
             defer { isDraining = false }
 
-            while let item = pending.first, isOnline {
+            while let item = pending.first, isOnline, settings.isCloudAIAuthorized {
                 do {
                     let reply = try await send(item, settings: settings)
                     pending.removeAll { $0.id == item.id }

@@ -27,12 +27,19 @@ Keep the page visually quiet and use whitespace to separate work from controls.
   inspect settings on the live product. Skip restores a clean workspace and
   leaves a Resume tour button; Finish removes that button permanently and shows
   a brief, non-modal ready confirmation.
-- Write → choose an assistant capability → Ask Penpal. The action has the
-  strongest emphasis; capability and response preferences are secondary.
-- Working status appears above the dock controls. On narrow windows the controls
-  scroll horizontally, preserving their labels and touch targets. Tour steps
-  automatically reveal the relevant toolbar group. Follow-up overlays use the
-  measured dock height to avoid covering its status row.
+- Write → meet Penpal on the page. Questions (`?`), equations, and mode prompts
+  float a whisper-quiet action pill right beside the active ink (one tap at the
+  pen tip, or keep writing to dismiss silently). Passive notes stay completely
+  quiet. Conversational modes (`Companion`, `Language Partner`, `Debate`) offer
+  an optional `Auto` flow with an abortable countdown right beside the ink.
+  Boxing any note targets it directly, and the dock action adapts its label and
+  emphasis to the capability and whether new ink is waiting.
+- Status whispers appear as calm, non-blocking paper notices instead of modal
+  alerts so nothing steals focus from Apple Pencil. Working status appears
+  above the dock controls. On narrow windows the controls scroll horizontally,
+  preserving their labels and touch targets. Tour steps automatically reveal
+  the relevant toolbar group. Follow-up overlays use the measured dock height
+  to avoid covering its status row.
 
 The legacy note store remains the persistence and backup engine so existing
 data is not deleted, but library navigation is no longer part of the primary UI.

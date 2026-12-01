@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import re
+import sys
 import unicodedata
 from urllib.parse import urlparse
 from typing import Any
@@ -49,6 +50,35 @@ class GeminiError(Exception):
     """Raised when Gemini cannot produce a reply."""
 
 
+def _install_pyodide_genai_patches() -> None:
+    """
+    Cloudflare Python Workers (`httpx2_jsfetch`) yield `memoryview` buffers from
+    `response.iter_bytes()`, whereas `google.genai._api_client._SseLineDecoder.decode`
+    calls `.endswith()` / `.splitlines()` assuming `bytes`. Coercing non-`bytes`
+    buffers to `bytes` keeps SSE streaming (`generate_content_stream`) working.
+    """
+    try:
+        from google.genai import _api_client  # type: ignore[attr-defined]
+
+        decoder_cls = getattr(_api_client, "_SseLineDecoder", None)
+        if decoder_cls is None or getattr(decoder_cls, "_penpal_patched", False):
+            return
+        orig_decode = decoder_cls.decode
+
+        def _safe_decode(self: Any, chunk: Any) -> list[str]:
+            if not isinstance(chunk, bytes):
+                chunk = bytes(chunk)
+            return orig_decode(self, chunk)
+
+        decoder_cls.decode = _safe_decode  # type: ignore[method-assign]
+        decoder_cls._penpal_patched = True  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_install_pyodide_genai_patches()
+
+
 def _client() -> genai.Client:
     import sys
 
@@ -74,12 +104,16 @@ def _client() -> genai.Client:
         return genai.Client(
             api_key=key,
             http_options=types.HttpOptions(
+                api_version="v1beta",
                 timeout=int(timeout_seconds) * 1000,
                 **emscripten_args,
             ),
         )
     except Exception:  # noqa: BLE001 — older SDKs lack the option
-        return genai.Client(api_key=key)
+        return genai.Client(
+            api_key=key,
+            http_options={"api_version": "v1beta"},
+        )
 
 
 # The model occasionally leaks its own stage directions onto the page —
@@ -1364,7 +1398,10 @@ def generate_reference_image(
         if aspect_ratio in ("1:1", "4:3", "3:4", "16:9", "9:16")
         else "1:1"
     )
-    if quality == "detailed":
+    # On Cloudflare Python Workers (Pyodide), decoding and skeletonizing a 2K
+    # (2048x2048) PNG exceeds the Worker isolate CPU budget (error 1102); keep
+    # the premium `gemini-3-pro-image` model for `detailed` at 1K on emscripten.
+    if quality == "detailed" and sys.platform != "emscripten":
         config["image_config"] = types.ImageConfig(
             aspect_ratio=aspect_ratio, image_size="2K"
         )

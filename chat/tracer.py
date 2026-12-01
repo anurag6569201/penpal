@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import io
 import math
+import sys
 from typing import Any
 
 import numpy as np
@@ -25,7 +26,8 @@ _OUTLINE_FRACTION = 0.45         # a stroke is "outline" if its bbox diagonal is
                                  # >= this fraction of the biggest one
 _MAX_IMAGE_SIDE = 8192
 _MAX_IMAGE_PIXELS = 25_000_000   # bounds raw decode memory inside 128 MB Workers
-_MAX_SKELETON_ITERS = 64         # caps CPU on thick filled regions
+_MAX_SKELETON_ITERS = 16 if sys.platform == "emscripten" else 64
+_EMSCRIPTEN_WORK_MAX_SIDE = 512  # keeps Pyodide WASM thinning inside Worker CPU cap (1102)
 
 
 @dataclass(frozen=True)
@@ -253,58 +255,88 @@ def _line_mask(img_gray: np.ndarray, mode: str = "auto") -> np.ndarray:
 # 2. skeleton -> polylines
 # --------------------------------------------------------------------------
 def _skeleton_to_paths(skel: np.ndarray) -> list[list[tuple[int, int]]]:
-    """Walk a 1px skeleton into polylines, in (x, y)."""
-    pts = set(map(tuple, np.argwhere(skel)))  # (row, col)
+    """Walk a 1px skeleton into polylines, in (x, y), using C/NumPy degree maps."""
+    if skel.size == 0 or not skel.any():
+        return []
 
-    def nbrs(p):
-        r, c = p
-        return [(r + dr, c + dc) for dr, dc in _NB if (r + dr, c + dc) in pts]
+    p = np.pad(skel.astype(np.uint8), 1, mode="constant", constant_values=0)
+    deg_arr = (
+        p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
+        + p[1:-1, :-2] + p[1:-1, 2:]
+        + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+    )
+    deg_arr = np.where(skel, deg_arr, 0)
+    rows, cols = skel.shape
+    skel_list = skel.tolist()
+    deg_list = deg_arr.tolist()
 
-    deg = {p: len(nbrs(p)) for p in pts}
-    specials = [p for p in pts if deg[p] != 2]   # endpoints (1) + junctions (>=3)
-    used: set = set()
+    coords = np.argwhere(skel)
+    all_pts = [(int(r), int(c)) for r, c in coords]
+    specials = [pt for pt in all_pts if deg_list[pt[0]][pt[1]] != 2]
+    used: set[tuple[int, int]] = set()
 
-    def edge(a, b):
+    def nbrs(r: int, c: int) -> list[tuple[int, int]]:
+        out: list[tuple[int, int]] = []
+        for dr, dc in _NB:
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < rows and 0 <= nc < cols and skel_list[nr][nc]:
+                out.append((nr, nc))
+        return out
+
+    def edge_key(r1: int, c1: int, r2: int, c2: int) -> tuple[int, int]:
+        a = r1 * cols + c1
+        b = r2 * cols + c2
         return (a, b) if a <= b else (b, a)
 
     paths: list[list[tuple[int, int]]] = []
 
     # 3a. open edges between endpoints / junctions
-    for s in specials:
-        for n in nbrs(s):
-            if edge(s, n) in used:
+    for sr, sc in specials:
+        for nr, nc in nbrs(sr, sc):
+            ek = edge_key(sr, sc, nr, nc)
+            if ek in used:
                 continue
-            path, prev, cur = [s, n], s, n
-            used.add(edge(s, n))
-            while deg[cur] == 2:
-                nxt = [q for q in nbrs(cur) if q != prev]
-                if not nxt:
+            used.add(ek)
+            path = [(sc, sr), (nc, nr)]
+            pr, pc, cr, cc = sr, sc, nr, nc
+            while deg_list[cr][cc] == 2:
+                nxt_r, nxt_c = -1, -1
+                for qr, qc in nbrs(cr, cc):
+                    if qr != pr or qc != pc:
+                        nxt_r, nxt_c = qr, qc
+                        break
+                if nxt_r < 0:
                     break
-                nxt = nxt[0]
-                used.add(edge(cur, nxt))
-                path.append(nxt)
-                prev, cur = cur, nxt
+                used.add(edge_key(cr, cc, nxt_r, nxt_c))
+                path.append((nxt_c, nxt_r))
+                pr, pc, cr, cc = cr, cc, nxt_r, nxt_c
             paths.append(path)
 
     # 3b. isolated closed loops (all degree-2, never touch a special node)
-    for p in pts:
-        for n in nbrs(p):
-            if edge(p, n) in used:
+    for sr, sc in all_pts:
+        if deg_list[sr][sc] != 2:
+            continue
+        for nr, nc in nbrs(sr, sc):
+            ek = edge_key(sr, sc, nr, nc)
+            if ek in used:
                 continue
-            path, prev, cur = [p, n], p, n
-            used.add(edge(p, n))
-            while cur != p and deg[cur] == 2:
-                nxt = [q for q in nbrs(cur)
-                       if q != prev and edge(cur, q) not in used]
-                if not nxt:
+            used.add(ek)
+            path = [(sc, sr), (nc, nr)]
+            pr, pc, cr, cc = sr, sc, nr, nc
+            while (cr != sr or cc != sc) and deg_list[cr][cc] == 2:
+                nxt_r, nxt_c = -1, -1
+                for qr, qc in nbrs(cr, cc):
+                    if (qr != pr or qc != pc) and edge_key(cr, cc, qr, qc) not in used:
+                        nxt_r, nxt_c = qr, qc
+                        break
+                if nxt_r < 0:
                     break
-                nxt = nxt[0]
-                used.add(edge(cur, nxt))
-                path.append(nxt)
-                prev, cur = cur, nxt
+                used.add(edge_key(cr, cc, nxt_r, nxt_c))
+                path.append((nxt_c, nxt_r))
+                pr, pc, cr, cc = cr, cc, nxt_r, nxt_c
             paths.append(path)
 
-    return [[(c, r) for (r, c) in p] for p in paths]
+    return paths
 
 
 # --------------------------------------------------------------------------
@@ -398,13 +430,18 @@ def trace(image_bytes: bytes, label: str = "illustration",
             oriented = ImageOps.exif_transpose(raw_img)
             w, h = oriented.size
             source_aspect_ratio = w / max(1, h)
-            scale = min(1.0, profile.work_max_side / max(h, w))
-            gray_pil = _to_grayscale_on_white(oriented)
+            max_side = (
+                min(profile.work_max_side, _EMSCRIPTEN_WORK_MAX_SIDE)
+                if sys.platform == "emscripten"
+                else profile.work_max_side
+            )
+            scale = min(1.0, max_side / max(h, w))
             if scale < 1.0:
                 new_w = max(1, int(w * scale))
                 new_h = max(1, int(h * scale))
-                gray_pil = gray_pil.resize((new_w, new_h), Image.Resampling.BOX)
-                w, h = gray_pil.size
+                oriented = oriented.resize((new_w, new_h), Image.Resampling.BOX)
+            gray_pil = _to_grayscale_on_white(oriented)
+            w, h = gray_pil.size
             gray = np.asarray(gray_pil, dtype=np.uint8)
     except Exception:  # noqa: BLE001
         return {"kind": "refusal", "message": "That image could not be read."}

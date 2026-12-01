@@ -45,6 +45,83 @@ enum InkAnalyzer {
         return lines.map { DetectedLine(rect: $0) }
     }
 
+    /// Isolates the newest contiguous block of handwriting ("active thought")
+    /// among strokes drawn since `newStart`.
+    ///
+    /// When a user writes passive notes at the top of a page and later moves
+    /// down to jot a question or equation, this keeps the in-place prompt chip
+    /// scoped to that newest thought instead of scooping up unrelated earlier
+    /// notes — while still keeping multi-line prompts written together intact.
+    static func latestThoughtCluster(
+        in all: [PKStroke],
+        from newStart: Int,
+        lineGap: CGFloat
+    ) -> [PKStroke] {
+        let safeStart = max(0, min(newStart, all.count))
+        guard safeStart < all.count else { return [] }
+        let tail = Array(all[safeStart...])
+        guard tail.count > 1 else { return tail }
+
+        let verticalSpanLimit = max(lineGap * 2.4, 105)
+        let sameLineTolerance = max(lineGap * 1.1, 48)
+        let maxTimeGap: TimeInterval = 22
+
+        var selectedIndices: [Int] = [tail.count - 1]
+        var clusterRect = tail[tail.count - 1].renderBounds
+        var anchorDate = tail[tail.count - 1].path.creationDate
+
+        for i in stride(from: tail.count - 2, through: 0, by: -1) {
+            let s = tail[i]
+            let r = s.renderBounds
+            let vGap: CGFloat
+            if r.maxY < clusterRect.minY {
+                vGap = clusterRect.minY - r.maxY
+            } else if r.minY > clusterRect.maxY {
+                vGap = r.minY - clusterRect.maxY
+            } else {
+                vGap = 0
+            }
+            let dt = abs(anchorDate.timeIntervalSince(s.path.creationDate))
+            let sameLineBand = vGap <= sameLineTolerance
+            let nearVertically = vGap <= verticalSpanLimit
+
+            // Keep strokes that sit on the same line (even if edited after a
+            // short pause) or continue a multi-line thought written together.
+            if (nearVertically && dt <= maxTimeGap) || (sameLineBand && dt <= 60) {
+                selectedIndices.append(i)
+                clusterRect = clusterRect.union(r)
+                anchorDate = min(anchorDate, s.path.creationDate)
+            } else if vGap > verticalSpanLimit {
+                // Separate spatial region higher on the page — stop here.
+                break
+            } else {
+                // Long pause between separate thoughts — stop here.
+                break
+            }
+        }
+        return selectedIndices.reversed().map { tail[$0] }
+    }
+
+    /// Collects every stroke in `all` sharing the same horizontal line band as
+    /// the bottom line of `targetStrokes` (used when the user appends "=" or
+    /// "?" next to an earlier note on the page).
+    static func horizontalLineMates(
+        for targetStrokes: [PKStroke],
+        in all: [PKStroke]
+    ) -> [PKStroke] {
+        guard !targetStrokes.isEmpty else { return [] }
+        let lastLineRect = (clusterLines(targetStrokes)
+            .max { $0.rect.maxY < $1.rect.maxY })?.rect
+            ?? targetStrokes.reduce(CGRect.null) { $0.union($1.renderBounds) }
+        guard !lastLineRect.isNull else { return targetStrokes }
+        let bandMinY = lastLineRect.minY - max(10, lastLineRect.height * 0.65)
+        let bandMaxY = lastLineRect.maxY + max(8, lastLineRect.height * 0.45)
+        return all.filter { s in
+            let mid = s.renderBounds.midY
+            return mid >= bandMinY && mid <= bandMaxY
+        }
+    }
+
     /// Estimates the user's x-height from detected line heights.
     /// A written line of text is roughly 2.2x the x-height (ascender + descender).
     static func estimateXHeight(lines: [DetectedLine]) -> CGFloat {

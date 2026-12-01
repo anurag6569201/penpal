@@ -23,9 +23,7 @@ uv run pywrangler deploy
 
 ```bash
 cd /Users/anuragsingh/Documents/GitHub/penpal
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+uv sync
 cp .env.example .env
 # Put your Gemini API key in .env
 

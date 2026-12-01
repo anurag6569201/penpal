@@ -1,36 +1,6 @@
 // Penpal — Ink Studio welcome. A direct, account-free path to the page.
 
-import Combine
 import SwiftUI
-
-// MARK: - Auth stub (PENDING real Google SDK)
-
-/// Placeholder for Google Sign-In. Holds exactly the state the real SDK will
-/// manage, so swapping it in later touches this file only.
-@MainActor
-final class AuthStub: ObservableObject {
-    static let shared = AuthStub()
-
-    @Published private(set) var isSignedIn: Bool =
-        UserDefaults.standard.bool(forKey: "penpal.auth.stub.signedIn")
-    @Published private(set) var displayName: String? =
-        UserDefaults.standard.string(forKey: "penpal.auth.stub.name")
-
-    /// Pretends to sign in. The real implementation replaces the body.
-    func signInWithGoogle() {
-        isSignedIn = true
-        displayName = "Penpal user"
-        UserDefaults.standard.set(true, forKey: "penpal.auth.stub.signedIn")
-        UserDefaults.standard.set(displayName, forKey: "penpal.auth.stub.name")
-    }
-
-    func signOut() {
-        isSignedIn = false
-        displayName = nil
-        UserDefaults.standard.removeObject(forKey: "penpal.auth.stub.signedIn")
-        UserDefaults.standard.removeObject(forKey: "penpal.auth.stub.name")
-    }
-}
 
 // MARK: - Welcome
 

@@ -129,7 +129,13 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
     var settings: HandwritingSettings = .shared { didSet { applySettings() } }
     /// When false, ink is normal Notes drawing — no OCR / brain / reply.
-    var penpalEnabled: Bool = false
+    var penpalEnabled: Bool = false {
+        didSet {
+            if !penpalEnabled {
+                dismissPromptChip(animated: false, snooze: false)
+            }
+        }
+    }
     /// When true (Smart Shapes Mode toggle), every lifted stroke snaps
     /// immediately to a clean geometric shape and box-to-send / idle OCR pause.
     var smartShapesMode: Bool = false
@@ -150,10 +156,16 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     var onGestureFeedback: ((GestureFeedback) -> Void)?
     /// Emitted whenever a plottable function of `x` is solved or discussed so UI can offer 1-tap Graph.
     var onPlottableFunctionChange: ((String?) -> Void)?
+    /// Emitted whenever the canvas transitions between having fresh unwritten-to ink vs none,
+    /// so the dock action button reflects real page state honestly.
+    var onPendingInkChange: ((Bool) -> Void)?
     var onInteractivePermissionRequest: ((
         InteractivePermissionPrompt,
         @escaping (InteractivePermissionDecision) -> Void
     ) -> Void)?
+    /// Fired when a cloud AI action needs explicit third-party AI consent
+    /// before transmitting user content (App Store Guidelines 5.1.1 / 5.1.2).
+    var onCloudAIConsentRequest: ((@escaping (Bool) -> Void) -> Void)?
     var onDrawingChange: ((PKDrawing) -> Void)?
     var onUndoRedoChange: ((Bool, Bool) -> Void)?
     /// Fired whenever the typed (font-style) Penpal texts on this page change,
@@ -208,9 +220,14 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     private var idleTimer: Timer?
     /// The floating "5 × 5 — Solve" confirmation, when one is showing.
     private var intentChip: MathIntentChip?
+    /// Whisper-quiet in-place action pill anchored beside newly written prompts.
+    private var promptChip: InkPromptChip?
+    /// Stroke count snoozed when the user explicitly tapped × on `promptChip`.
+    private var snoozedPromptStrokeCount: Int?
     /// Delays the "Reading…" banner so short OCR doesn't flash chrome.
     private var readingBannerTask: Task<Void, Never>?
-    private var lastReplyStrokeCount = 0
+    private var lastReplyStrokeCount = 0 { didSet { publishPendingInk() } }
+    private var lastPublishedPendingInk: Bool?
     private var lastObservedStrokeCount = 0
     private var lastReplyBottom: CGFloat = 0
 
@@ -695,6 +712,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         setReadingBanner(false)
         renderer.clearInk()
         dismissIntentChip()
+        dismissPromptChip(animated: false, snooze: false)
+        snoozedPromptStrokeCount = nil
         idleTimer?.invalidate()
         cancelShapeHold(clearSnapped: true)
 
@@ -816,6 +835,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         renderer.clearAnswerGhost()
         renderer.clearReplyGuide()
         dismissIntentChip()
+        dismissPromptChip(animated: false, snooze: false)
         if isToolPickerInitialized {
             toolPicker.setVisible(false, forFirstResponder: canvas)
             toolPicker.removeObserver(canvas)
@@ -891,6 +911,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     func undo(showFeedback: Bool = false) {
         idleTimer?.invalidate()
         dismissIntentChip()
+        dismissPromptChip(animated: false, snooze: false)
         dismissAnswerPreviewIfNeeded()
         if renderer.isWriting {
             completePendingReplyInstantly()
@@ -909,6 +930,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         manager.undo()
         lastObservedStrokeCount = canvas.drawing.strokes.count
         lastReplyStrokeCount = min(lastReplyStrokeCount, canvas.drawing.strokes.count)
+        publishPendingInk()
         publishUndoRedo()
         onDrawingChange?(canvas.drawing)
         TourEventBus.shared.emit(.undoPerformed)
@@ -926,6 +948,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     func redo(showFeedback: Bool = false) {
         idleTimer?.invalidate()
         dismissIntentChip()
+        dismissPromptChip(animated: false, snooze: false)
         dismissAnswerPreviewIfNeeded()
         guard let manager = canvas.undoManager, manager.canRedo else {
             if showFeedback {
@@ -941,6 +964,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         manager.redo()
         lastObservedStrokeCount = canvas.drawing.strokes.count
         lastReplyStrokeCount = min(lastReplyStrokeCount, canvas.drawing.strokes.count)
+        publishPendingInk()
         publishUndoRedo()
         onDrawingChange?(canvas.drawing)
         if showFeedback {
@@ -975,6 +999,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         setReadingBanner(false)
         renderer.clearInk()
         dismissIntentChip()
+        dismissPromptChip(animated: false, snooze: false)
+        snoozedPromptStrokeCount = nil
         idleTimer?.invalidate()
         cancelShapeHold(clearSnapped: true)
         suppressChanges = true
@@ -998,6 +1024,56 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     /// the next new stroke re-arms the gesture scan normally.
     func prepareForPenpalActivation() {
         idleTimer?.invalidate()
+        dismissPromptChip(animated: false, snooze: false)
+        publishPendingInk()
+    }
+
+    /// Dismisses any floating in-place prompt chip (e.g. on mode change or
+    /// when turning Penpal mode off).
+    func dismissPromptChip(animated: Bool = true, snooze: Bool = false) {
+        if snooze {
+            snoozedPromptStrokeCount = canvas.drawing.strokes.count
+        }
+        guard let chip = promptChip else { return }
+        promptChip = nil
+        chip.dismiss(animated: animated, userInitiated: false)
+    }
+
+    private func publishPendingInk() {
+        let hasPending = canvas.drawing.strokes.count > lastReplyStrokeCount
+        if hasPending != lastPublishedPendingInk {
+            lastPublishedPendingInk = hasPending
+            onPendingInkChange?(hasPending)
+        }
+    }
+
+    /// Runs `allowed` immediately when Cloud AI is already consented, or
+    /// requests explicit third-party AI consent before any network upload.
+    private func withCloudAIConsent(
+        onDeclined: (() -> Void)? = nil,
+        allowed: @escaping () -> Void
+    ) {
+        if settings.aiCloudConsentGranted {
+            allowed()
+            return
+        }
+        guard let request = onCloudAIConsentRequest else {
+            abandonPendingBox()
+            setReadingBanner(false)
+            onDeclined?()
+            return
+        }
+        let gen = loadGeneration
+        request { [weak self] granted in
+            guard let self, self.loadGeneration == gen else { return }
+            if granted && self.settings.isCloudAIAuthorized {
+                allowed()
+            } else {
+                self.abandonPendingBox()
+                self.setReadingBanner(false)
+                onDeclined?()
+            }
+        }
     }
 
     private func publishUndoRedo() {
@@ -1023,6 +1099,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                         sourceStrokes: [PKStroke]) {
         guard settings.useBrain else {
             onStatus?("Solving this needs the brain — enable it in Settings → Behavior.")
+            return
+        }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.solveStreaming(expression, placement: placement, sourceStrokes: sourceStrokes)
+            }
             return
         }
         let store = ConversationStore.shared
@@ -1239,6 +1321,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Tracing needs the brain server — enable it in Settings → Behavior.")
             return
         }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.traceExternalPhoto(rawImage)
+            }
+            return
+        }
 
         let image = Self.normalizedUp(rawImage)
         guard let jpegData = Self.visionJPEGData(image) else {
@@ -1249,7 +1337,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         brainBusy = true
         onThinkingChange?(true)
         onWritingStateChange?(true)
-        onStatus?("Tracing your image…")
+        onStatus?("")
         let gen = loadGeneration
 
         Task { @MainActor in
@@ -2290,9 +2378,10 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
         updateContentLayout()
         if resizing {
-            // Dismiss any floating math chip or hover guide anchored in the old
+            // Dismiss any floating chips or hover guide anchored in the old
             // coordinate box so rotation / window resizing never strands chrome.
             dismissIntentChip()
+            dismissPromptChip(animated: false, snooze: false)
             renderer.clearReplyGuide()
             applyChromeInsets()
             // Preserve the top visible page coordinate across rotation and
@@ -2339,9 +2428,10 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         layoutPaper()
-        // The confirmation chip is anchored in view space, so scrolling
-        // would drift it away from its expression — retire it instead.
+        // Floating chips are anchored in view space, so scrolling would drift
+        // them away from their ink — retire them cleanly instead.
         dismissIntentChip()
+        dismissPromptChip(animated: true, snooze: false)
         updatePageAddPriming()
     }
 
@@ -2415,9 +2505,11 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
     /// The pen has touched down — writing wins. The active code block drops
     /// back below the ink layer automatically, so the stroke lands on top of
-    /// it just like anywhere else on the page.
+    /// it just like anywhere else on the page. Any floating prompt chip (and
+    /// any active Auto-reply countdown) cancels immediately on touch-down.
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         setActiveCodeBlock(nil)
+        dismissPromptChip(animated: true, snooze: false)
         TourEventBus.shared.emit(.inkWritten)
     }
 
@@ -2461,9 +2553,13 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         renderer.cancelPondering()
         renderer.cancelCelebrate()
         setReadingBanner(false)
-        // Same for a pending confirmation: the expression just changed, so
-        // the chip is stale. A fresh one appears at the next pause.
+        // Same for pending chips: the expression/prompt just changed, so
+        // any floating chip is stale. A fresh one appears at the next pause.
         dismissIntentChip()
+        dismissPromptChip(animated: true, snooze: false)
+        if snoozedPromptStrokeCount != currentCount {
+            snoozedPromptStrokeCount = nil
+        }
         // PEN-11: the user kept writing, so any live preview is now stale.
         // Dismissing on ANY new ink is the right default — a preview that
         // lingers past the expression it described is worse than none.
@@ -2477,6 +2573,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         // Erasing or undoing can shrink the stroke list below our "already
         // seen" marker — clamp it or new ink would never trigger again.
         lastReplyStrokeCount = min(lastReplyStrokeCount, canvasView.drawing.strokes.count)
+        publishPendingInk()
         idleTimer?.invalidate()
         if canvasView.undoManager?.isUndoing == true || canvasView.undoManager?.isRedoing == true {
             return
@@ -2527,6 +2624,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
         if settings.capability == "illustrator", !wantsInteractive {
             requestIllustration(trimmed)
+            return
+        }
+        if settings.useBrain && !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.sendTextMessage(trimmed)
+            }
             return
         }
         idleTimer?.invalidate()
@@ -2780,26 +2883,18 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
     }
 
-    /// Trigger rules (PEN-41 — nothing model-backed fires by itself):
-    /// - EVERY capability — Companion, Mathematician, Illustrator,
-    ///   Interactive, Language, Debate, Arranger — needs explicit intent:
-    ///   tapping Ask, or drawing a box round the request. A pause while
-    ///   writing is never a send. People stop mid-prompt to think, reread
-    ///   and fix letters; treating that as intent fires the model at half a
-    ///   question, and for the Arranger it composes an entire page from one.
-    /// - A box around new handwriting is that same explicit send in every
-    ///   mode: Mathematician solves the crop, Illustrator sketches,
-    ///   Interactive builds a block, Arranger composes a page, and Companion
-    ///   / Language / Debate reply to the enclosed writing.
-    /// - The on-device calculator is NOT a capability and stays instant: an
-    ///   expression ending in "=" is answered on a pause when Penpal is off,
-    ///   or in Penpal + Companion. It costs nothing and never leaves the
-    ///   device. Penpal + Mathematician deliberately excludes it — there "="
-    ///   belongs to the brain, and so waits for Ask like everything else.
-    /// - Drawn gestures (strike-through to delete, double underline to check
-    ///   working) also stay instant, because drawing one IS the intent.
-    /// `auto` is true when the gesture scan fired; false for an explicit
-    /// "reply now" request from the user.
+    /// Trigger rules — paper-native, mode-aware, and never uninvited:
+    /// - Drawn gestures (strike-through / scribble to erase, double underline to
+    ///   check working) and boxed selections execute immediately.
+    /// - The on-device "=" calculator stays instant (never leaves the device).
+    /// - On a pause (`auto: true`), NO capability fires uninvited. Instead,
+    ///   `PenpalInteractionPolicy` evaluates the active ink cluster and floats a
+    ///   whisper-quiet `InkPromptChip` right beside questions, equations, and
+    ///   mode prompts (staying silent on passive notes). In conversational modes
+    ///   (`Companion`, `Language`, `Debate`) with Auto-reply opted in, that chip
+    ///   runs a calm, abortable 1.4s countdown right beside the ink.
+    /// - Tapping the dock action button (`auto: false`) runs the active
+    ///   capability explicitly on all fresh ink since the last reply.
     func replyNow(auto: Bool = false) {
         idleTimer?.invalidate()
         // Busy = animating (isWriting), waiting to bake (pendingBake), or a
@@ -2811,10 +2906,19 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
         let all = canvas.drawing.strokes
         guard all.count > lastReplyStrokeCount else {
-            if !auto { onStatus?("Write something new, then tap Ask.") }
+            if !auto {
+                onStatus?("Write on the page first — or draw a box around any earlier note.")
+            }
             return
         }
+        if !auto {
+            dismissPromptChip(animated: true, snooze: false)
+            dismissIntentChip()
+            snoozedPromptStrokeCount = nil
+        }
+
         let newStart = lastReplyStrokeCount
+        let expectedStrokeCount = all.count
         let newStrokes = Array(all[newStart...])
         lastReplyStrokeCount = all.count
 
@@ -2843,37 +2947,30 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
 
         // Boxed selection is an explicit send in every mode — Ask without
-        // drawing a box still works below. Specialties wait for the box (or
-        // Ask) so a pause halfway through a handwritten prompt never sends it.
+        // drawing a box still works below.
         if consumeBoxedSelectionIfPresent(all: all, newStart: newStart) {
             return
         }
 
-        // NO CAPABILITY EVER FIRES ON A PAUSE.
-        //
-        // Every model-backed capability — companion, mathematician,
-        // illustrator, interactive, language, debate, arranger — requires
-        // explicit intent: tapping Ask, or drawing a box round the request.
-        // A pause is not intent. Someone writing a prompt stops to think, to
-        // reread, to fix a letter; treating any of those as "send" fires the
-        // model at a half-written question, and for the arranger that means
-        // a whole page composed out of an unfinished sentence.
-        //
-        // The specialist modes return here because none of them uses the
-        // on-device calculator below. Companion and Penpal-off fall THROUGH,
-        // so the instant "=" answer still works on a pause — it is local,
-        // free, and not a capability. Its own `auto` guard further down stops
-        // the brain call.
-        //
-        // Nothing was consumed visually, but the stroke counter moved — put
-        // it back, so a later box or Ask still sees this ink as new input.
-        // Note: mathematicianMode allows on-device arithmetic on pause below,
-        // but guards against auto-calling the brain on pause.
-        if auto, illustratorMode || interactiveMode
-                    || languageMode || debateMode || arrangerMode {
+        // On a pause in specialist modes when both the in-place chip and
+        // Auto-reply are turned off, bail out early without spending OCR.
+        let wantsPauseCue = penpalEnabled && (
+            settings.showInlinePromptChip
+            || (settings.autoReplyInConversation
+                && PenpalInteractionPolicy.supportsAutoFlow(capability: settings.capability))
+        )
+        if auto, !wantsPauseCue,
+           illustratorMode || interactiveMode || languageMode || debateMode || arrangerMode {
             lastReplyStrokeCount = newStart
             return
         }
+
+        // On a pause, scope OCR & the floating cue to the newest contiguous
+        // thought cluster so passive notes higher up on the page don't bleed
+        // into a fresh question. Explicit dock Ask still sends all new ink.
+        let inkToRead = auto
+            ? InkAnalyzer.latestThoughtCluster(in: all, from: newStart, lineGap: lineGap)
+            : newStrokes
 
         // Offer one extra virtual page to the placer — pages are infinite,
         // so "page full" just means "grow".
@@ -2882,7 +2979,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                                    height: contentHeight + max(400, bounds.height))
         // Size comes from the ruled lines (or manual setting) — never from
         // measuring the user's ink, which made reply size wander.
-        guard let placement = InkAnalyzer.placement(newStrokes: newStrokes,
+        guard let placement = InkAnalyzer.placement(newStrokes: inkToRead,
                                                     previousBottom: lastReplyBottom,
                                                     pageBounds: virtualBounds,
                                                     leftMargin: leftMargin,
@@ -2891,7 +2988,11 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                                                     occupiedStrokes: all,
                                                     preferredXHeight: lineRelativeXHeight) else {
             // Only nag when the user explicitly asked for a reply.
-            if !auto { onStatus?("Write a little more before asking for a reply.") }
+            if auto {
+                lastReplyStrokeCount = newStart
+            } else {
+                onStatus?("Write a little more before asking for a reply.")
+            }
             return
         }
 
@@ -2903,7 +3004,6 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
         // Read the ink, then route. Highlight animation only for math with
         // "=" (or a boxed problem) — never for ordinary companion pauses.
-        let inkToRead = newStrokes
         let traits = traitCollection
         let gen = loadGeneration
 
@@ -2949,308 +3049,253 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                 analyzing = true
             }
 
-            // Prefer a full-line reading when "=" is only in the latest stroke.
+            // Prefer a full-line reading when "=" or "?" is only in the latest
+            // strokes (so jotting "=" or "?" beside an earlier note reads the
+            // entire line cleanly).
             var fullLineText: String?
             var lineCandidates: [String] = []
             var lineMatesStrokes: [PKStroke] = []
-            if hasEquals {
-                let lastLineRect = (InkAnalyzer.clusterLines(inkToRead)
-                    .max { $0.rect.maxY < $1.rect.maxY })?.rect
-                    ?? inkToRead.reduce(CGRect.null) { $0.union($1.renderBounds) }
-                if !lastLineRect.isNull {
-                    let bandMinY = lastLineRect.minY - max(8, lastLineRect.height * 0.6)
-                    let bandMaxY = lastLineRect.maxY + max(6, lastLineRect.height * 0.4)
-                    let lineMates = all.filter { s in
-                        let mid = s.renderBounds.midY
-                        return mid >= bandMinY && mid <= bandMaxY
-                    }
-                    if lineMates.count > inkToRead.count {
-                        let recognizedLine = await InkRecognizer.recognizeCandidates(
-                            strokes: lineMates,
-                            traits: traits,
-                            recognitionLanguages: recognitionLanguages)
-                        guard self.loadGeneration == gen else { return }
-                        lineCandidates = recognizedLine
-                        lineMatesStrokes = lineMates
-                        fullLineText = recognizedLine.first?
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if mathematicianMode {
-                            self.renderer.beginAnalyzing(strokes: lineMates)
-                            analyzing = true
-                            self.setReadingBanner(true)
-                        }
+            let standaloneQuestion = !hasEquals && PenpalInteractionPolicy.isStandaloneQuestionMark(trimmed)
+            if hasEquals || standaloneQuestion {
+                let lineMates = InkAnalyzer.horizontalLineMates(for: inkToRead, in: all)
+                if lineMates.count > inkToRead.count {
+                    let recognizedLine = await InkRecognizer.recognizeCandidates(
+                        strokes: lineMates,
+                        traits: traits,
+                        recognitionLanguages: recognitionLanguages)
+                    guard self.loadGeneration == gen else { return }
+                    lineCandidates = recognizedLine
+                    lineMatesStrokes = lineMates
+                    fullLineText = recognizedLine.first?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if hasEquals && mathematicianMode {
+                        self.renderer.beginAnalyzing(strokes: lineMates)
+                        analyzing = true
+                        self.setReadingBanner(true)
                     }
                 }
             }
 
-            let interactiveText = (fullLineText?.isEmpty == false ? fullLineText! : trimmed)
-            if self.penpalEnabled,
-               PenpalAPI.shouldGenerateInteractive(
-                   message: interactiveText,
-                   capability: self.settings.capability
-               ) {
-                guard !interactiveText.isEmpty else {
-                    self.lastReplyStrokeCount = newStart
-                    if !auto {
+            let bestText = (fullLineText?.isEmpty == false ? fullLineText! : trimmed)
+            let activeStrokes = (!lineMatesStrokes.isEmpty && fullLineText?.isEmpty == false)
+                ? lineMatesStrokes
+                : inkToRead
+            let activePlacement: ReplyPlacement = {
+                guard !lineMatesStrokes.isEmpty, fullLineText?.isEmpty == false else {
+                    return placement
+                }
+                return InkAnalyzer.placement(
+                    newStrokes: lineMatesStrokes,
+                    previousBottom: self.lastReplyBottom,
+                    pageBounds: virtualBounds,
+                    leftMargin: self.leftMargin,
+                    lineGap: self.lineGap,
+                    rulesTopInset: self.rulesTopInset,
+                    occupiedStrokes: all,
+                    preferredXHeight: self.lineRelativeXHeight
+                ) ?? placement
+            }()
+
+            // Explicit dock tap (`!auto`) dispatches specialist capabilities
+            // immediately. Pause scans (`auto`) NEVER fire model-backed
+            // capabilities directly — they evaluate local "=" math below and
+            // otherwise float the whisper-quiet in-place `InkPromptChip`.
+            if !auto {
+                if self.penpalEnabled,
+                   PenpalAPI.shouldGenerateInteractive(
+                       message: bestText,
+                       capability: self.settings.capability
+                   ) {
+                    guard !bestText.isEmpty else {
+                        self.lastReplyStrokeCount = newStart
                         self.onStatus?("Write what you'd like to make interactive.")
+                        return
                     }
-                    return
-                }
-                guard self.settings.useBrain else {
-                    self.lastReplyStrokeCount = newStart
-                    self.onStatus?(
-                        "Interactive blocks need the brain — enable it in Settings → Behavior."
+                    guard self.settings.useBrain else {
+                        self.lastReplyStrokeCount = newStart
+                        self.onStatus?(
+                            "Interactive blocks need the brain — enable it in Settings → Behavior."
+                        )
+                        return
+                    }
+                    self.requestInteractive(
+                        bestText,
+                        placement: activePlacement,
+                        sourceStrokes: activeStrokes
                     )
                     return
                 }
-                self.requestInteractive(
-                    interactiveText,
-                    placement: placement,
-                    sourceStrokes: inkToRead
-                )
-                return
-            }
 
-            if languageMode {
-                let bestText = (fullLineText?.isEmpty == false ? fullLineText! : trimmed)
-                guard !bestText.isEmpty else {
-                    self.lastReplyStrokeCount = newStart
-                    if !auto { self.onStatus?("Write a sentence to practise.") }
-                    return
-                }
-                guard self.settings.useBrain else {
-                    self.lastReplyStrokeCount = newStart
-                    self.onStatus?(
-                        "Language Partner needs the brain — enable it in Settings → Behavior."
+                if languageMode {
+                    guard !bestText.isEmpty else {
+                        self.lastReplyStrokeCount = newStart
+                        self.onStatus?("Write a sentence to practise.")
+                        return
+                    }
+                    guard self.settings.useBrain else {
+                        self.lastReplyStrokeCount = newStart
+                        self.onStatus?(
+                            "Language Partner needs the brain — enable it in Settings → Behavior."
+                        )
+                        return
+                    }
+                    self.requestLanguageTurn(
+                        bestText,
+                        placement: activePlacement,
+                        sourceBounds: activePlacement.newInkBounds,
+                        sourceStrokes: activeStrokes
                     )
                     return
                 }
-                self.requestLanguageTurn(
-                    bestText,
-                    placement: placement,
-                    sourceBounds: placement.newInkBounds,
-                    sourceStrokes: inkToRead
-                )
-                return
+
+                if debateMode {
+                    guard !bestText.isEmpty else {
+                        self.lastReplyStrokeCount = newStart
+                        self.onStatus?("Write the claim you'd like challenged.")
+                        return
+                    }
+                    guard self.settings.useBrain else {
+                        self.lastReplyStrokeCount = newStart
+                        self.onStatus?(
+                            "Debate Partner needs the brain — enable it in Settings → Behavior."
+                        )
+                        return
+                    }
+                    self.requestDebateTurn(bestText, placement: activePlacement,
+                                           sourceStrokes: activeStrokes)
+                    return
+                }
+
+                if arrangerMode {
+                    guard !bestText.isEmpty else {
+                        self.lastReplyStrokeCount = newStart
+                        self.onStatus?("Write a topic, then tap Compose or box it.")
+                        return
+                    }
+                    guard self.settings.useBrain else {
+                        self.lastReplyStrokeCount = newStart
+                        self.onStatus?(
+                            "The arranger needs the brain — enable it in Settings → Behavior."
+                        )
+                        return
+                    }
+                    self.lastReplyBottom = max(self.lastReplyBottom,
+                                               activePlacement.newInkBounds.maxY)
+                    self.requestArrangedPage(bestText)
+                    return
+                }
+
+                if illustratorMode {
+                    guard !bestText.isEmpty else {
+                        self.lastReplyStrokeCount = newStart
+                        self.onStatus?("Write what you'd like me to draw, then tap Sketch or box it.")
+                        return
+                    }
+                    if let body = GraphPlotter.functionBody(in: bestText),
+                       self.drawGraph(of: body) {
+                        return
+                    }
+                    guard self.settings.useBrain else {
+                        self.lastReplyStrokeCount = newStart
+                        self.onStatus?(
+                            "Illustrator needs the brain — enable it in Settings → Behavior."
+                        )
+                        return
+                    }
+                    self.requestIllustration(bestText, refusalPlacement: activePlacement)
+                    return
+                }
             }
 
-            if debateMode {
-                let bestText = (fullLineText?.isEmpty == false ? fullLineText! : trimmed)
-                guard !bestText.isEmpty else {
-                    self.lastReplyStrokeCount = newStart
-                    if !auto { self.onStatus?("Write the claim you'd like challenged.") }
-                    return
-                }
-                guard self.settings.useBrain else {
-                    self.lastReplyStrokeCount = newStart
-                    self.onStatus?(
-                        "Debate Partner needs the brain — enable it in Settings → Behavior."
-                    )
-                    return
-                }
-                self.requestDebateTurn(bestText, placement: placement,
-                                       sourceStrokes: inkToRead)
-                return
-            }
-
-            // ARRANGER: only ever reached explicitly (Ask), since the guard
-            // above returns for every specialist mode on an idle pass.
-            if arrangerMode {
-                let bestText = (fullLineText?.isEmpty == false ? fullLineText! : trimmed)
-                guard !bestText.isEmpty else {
-                    self.lastReplyStrokeCount = newStart
-                    self.onStatus?("Write a topic, then tap Ask or box it.")
-                    return
-                }
-                guard self.settings.useBrain else {
-                    self.lastReplyStrokeCount = newStart
-                    self.onStatus?(
-                        "The arranger needs the brain — enable it in Settings → Behavior."
-                    )
-                    return
-                }
-                self.lastReplyBottom = max(self.lastReplyBottom,
-                                           placement.newInkBounds.maxY)
-                self.requestArrangedPage(bestText)
-                return
-            }
-
-            // Illustrator idle auto-send is suppressed above (box-only).
-            // This path is for an explicit replyNow(auto: false): recognised
-            // writing is a drawing request; real function plots stay on-device.
-            // Route before the calculator so "plot y = x^2" cannot be
-            // mistaken for an unfinished arithmetic expression.
-            if illustratorMode {
-                let bestText = (fullLineText?.isEmpty == false ? fullLineText! : trimmed)
-                guard !bestText.isEmpty else {
-                    self.lastReplyStrokeCount = newStart
-                    if !auto { self.onStatus?("Write what you'd like me to draw, then box it.") }
-                    return
-                }
-                if let body = GraphPlotter.functionBody(in: bestText),
-                   self.drawGraph(of: body) {
-                    return
-                }
-                guard self.settings.useBrain else {
-                    self.lastReplyStrokeCount = newStart
-                    self.onStatus?(
-                        "Illustrator needs the brain — enable it in Settings → Behavior."
-                    )
-                    return
-                }
-                self.requestIllustration(bestText, refusalPlacement: placement)
-                return
-            }
-
-            // Parse structured candidates for both local math and brain routing.
-            let structured = hasEquals
-                ? await MathInkParser.parse(strokes: inkToRead, traits: traits)
-                : nil
-            guard self.loadGeneration == gen else { return }
-            let lineStructured: String? = (hasEquals && !lineMatesStrokes.isEmpty)
-                ? await MathInkParser.parse(strokes: lineMatesStrokes, traits: traits)
-                : nil
-            guard self.loadGeneration == gen else { return }
-
-            let mathCandidates = Self.withTrailingEquals(
-                [structured].compactMap { $0 } + candidates, force: hasEquals)
-            let lineMathCandidates = lineMatesStrokes.isEmpty
-                ? []
-                : Self.withTrailingEquals(
-                    [lineStructured].compactMap { $0 } + lineCandidates,
-                    force: hasEquals)
-
+            // Local on-device "=" math runs on pause in Penpal-off, Companion,
+            // and Mathematician (instant, offline, zero network cost).
+            let allowLocalMath = !penpalEnabled || settings.capability == "companion" || mathematicianMode
+            var resolvedVariables: [String: Double] = [:]
+            var resolvedHit: (hit: (expression: String, answer: String), strokes: [PKStroke])?
+            var mathCandidates: [String] = []
+            var lineMathCandidates: [String] = []
             let startsWithContinuationOp = lastLineTrimmed.first.map {
                 "+-*×/÷^".contains($0)
             } ?? false
-            var resolvedVariables: [String: Double] = [:]
-            var resolvedHit: (hit: (expression: String, answer: String), strokes: [PKStroke])? = {
-                guard hasEquals else { return nil }
-                if startsWithContinuationOp, !lineMathCandidates.isEmpty {
-                    if let h = Self.calculatorHit(in: lineMathCandidates) {
-                        return (h, lineMatesStrokes)
+
+            if allowLocalMath && hasEquals {
+                let structured = await MathInkParser.parse(strokes: inkToRead, traits: traits)
+                guard self.loadGeneration == gen else { return }
+                let lineStructured: String? = !lineMatesStrokes.isEmpty
+                    ? await MathInkParser.parse(strokes: lineMatesStrokes, traits: traits)
+                    : nil
+                guard self.loadGeneration == gen else { return }
+
+                mathCandidates = Self.withTrailingEquals(
+                    [structured].compactMap { $0 } + candidates, force: true)
+                lineMathCandidates = lineMatesStrokes.isEmpty
+                    ? []
+                    : Self.withTrailingEquals(
+                        [lineStructured].compactMap { $0 } + lineCandidates,
+                        force: true)
+
+                resolvedHit = {
+                    if startsWithContinuationOp, !lineMathCandidates.isEmpty {
+                        if let h = Self.calculatorHit(in: lineMathCandidates) {
+                            return (h, lineMatesStrokes)
+                        }
+                        if let h = Self.calculatorHit(in: mathCandidates) {
+                            return (h, inkToRead)
+                        }
+                        return nil
                     }
                     if let h = Self.calculatorHit(in: mathCandidates) {
                         return (h, inkToRead)
                     }
+                    if !lineMathCandidates.isEmpty,
+                       let h = Self.calculatorHit(in: lineMathCandidates) {
+                        return (h, lineMatesStrokes)
+                    }
                     return nil
-                }
-                if let h = Self.calculatorHit(in: mathCandidates) {
-                    return (h, inkToRead)
-                }
-                if !lineMathCandidates.isEmpty,
-                   let h = Self.calculatorHit(in: lineMathCandidates) {
-                    return (h, lineMatesStrokes)
-                }
-                return nil
-            }()
+                }()
 
-            // Page-level math variables ("r = 5" above, then "2*pi*r =" here):
-            // only scanned when an expression ending in "=" has free variables
-            // and direct evaluation couldn't resolve it.
-            if hasEquals, resolvedHit == nil {
-                let probeCandidates = (startsWithContinuationOp && !lineMathCandidates.isEmpty)
-                    ? lineMathCandidates : mathCandidates
-                let needsVars = probeCandidates.contains { cand in
-                    let body = cand.hasSuffix("=") ? String(cand.dropLast()) : cand
-                    return !body.contains("=") && MathEvaluator.hasFreeVariable(body)
-                }
-                if needsVars {
-                    let targetStrokes = (startsWithContinuationOp && !lineMatesStrokes.isEmpty)
-                        ? lineMatesStrokes : inkToRead
-                    let targetRect = targetStrokes.reduce(CGRect.null) { $0.union($1.renderBounds) }
-                    let pageVars = await self.scanPageVariables(above: targetRect.minY,
-                                                                in: all,
-                                                                excluding: targetStrokes,
-                                                                traits: traits)
-                    guard self.loadGeneration == gen else { return }
-                    if !pageVars.isEmpty {
-                        if let h = Self.calculatorHit(in: probeCandidates, variables: pageVars) {
-                            resolvedHit = (h, targetStrokes)
-                            resolvedVariables = pageVars
-                        } else if !lineMathCandidates.isEmpty,
-                                  let h = Self.calculatorHit(in: lineMathCandidates, variables: pageVars) {
-                            resolvedHit = (h, lineMatesStrokes)
-                            resolvedVariables = pageVars
+                // Page-level math variables ("r = 5" above, then "2*pi*r =" here).
+                if resolvedHit == nil {
+                    let probeCandidates = (startsWithContinuationOp && !lineMathCandidates.isEmpty)
+                        ? lineMathCandidates : mathCandidates
+                    let needsVars = probeCandidates.contains { cand in
+                        let body = cand.hasSuffix("=") ? String(cand.dropLast()) : cand
+                        return !body.contains("=") && MathEvaluator.hasFreeVariable(body)
+                    }
+                    if needsVars {
+                        let targetStrokes = (startsWithContinuationOp && !lineMatesStrokes.isEmpty)
+                            ? lineMatesStrokes : inkToRead
+                        let targetRect = targetStrokes.reduce(CGRect.null) { $0.union($1.renderBounds) }
+                        let pageVars = await self.scanPageVariables(above: targetRect.minY,
+                                                                    in: all,
+                                                                    excluding: targetStrokes,
+                                                                    traits: traits)
+                        guard self.loadGeneration == gen else { return }
+                        if !pageVars.isEmpty {
+                            if let h = Self.calculatorHit(in: probeCandidates, variables: pageVars) {
+                                resolvedHit = (h, targetStrokes)
+                                resolvedVariables = pageVars
+                            } else if !lineMathCandidates.isEmpty,
+                                      let h = Self.calculatorHit(in: lineMathCandidates, variables: pageVars) {
+                                resolvedHit = (h, lineMatesStrokes)
+                                resolvedVariables = pageVars
+                            }
                         }
                     }
                 }
             }
 
-            // Penpal + Mathematician:
-            // 1. On-device instant arithmetic (e.g. 12 * 12 =) works immediately, even on pause.
-            // 2. Symbolic math, algebra (e.g. 3x+5=17), or proofs wait for explicit Ask or Box.
-            // 3. A pause while writing does NOT fire the brain uninvited.
-            if mathematicianMode {
-                var bestText = (fullLineText?.isEmpty == false ? fullLineText! : trimmed)
-                if let resolved = resolvedHit {
-                    self.onPlottableFunctionChange?(GraphPlotter.plottableExpression(from: resolved.hit.expression))
-                    if self.settings.confirmBeforeSolving {
-                        self.previewAnswer(answer: resolved.hit.answer,
-                                           placement: placement,
-                                           sourceStrokes: resolved.strokes)
-                    }
-                    if self.offerCalculation(expression: resolved.hit.expression,
-                                             answer: resolved.hit.answer,
-                                             placement: placement,
-                                             strokes: resolved.strokes,
-                                             variables: resolvedVariables) {
-                        releaseAnalyzing = false
-                    }
-                    return
-                }
-                if !auto, let body = GraphPlotter.functionBody(in: bestText),
-                   self.drawGraph(of: body) {
-                    return
-                }
-
-                if !auto, hasEquals || bestText.contains("=") {
-                    bestText = Self.ensureTrailingEquals(bestText)
-                    self.onPlottableFunctionChange?(GraphPlotter.plottableExpression(from: bestText))
-                    guard self.settings.useBrain else {
-                        self.onStatus?("Solving this needs the brain — enable it in Settings → Behavior.")
-                        return
-                    }
-                    self.askBrain(bestText, placement: placement,
-                                  capability: "mathematician", fallbackInk: nil)
-                } else if !auto {
-                    guard !bestText.isEmpty else {
-                        self.lastReplyStrokeCount = newStart
-                        self.onStatus?("Write a problem, then tap Ask.")
-                        return
-                    }
-                    self.onPlottableFunctionChange?(GraphPlotter.plottableExpression(from: bestText))
-                    guard self.settings.useBrain else {
-                        self.lastReplyStrokeCount = newStart
-                        self.onStatus?(
-                            "Solving this needs the brain — enable it in Settings → Behavior."
-                        )
-                        return
-                    }
-                    self.askBrain(bestText, placement: placement,
-                                  capability: "mathematician", fallbackInk: nil)
-                } else {
-                    // On pause (auto: true) in mathematician mode without on-device arithmetic,
-                    // keep stroke count so Ask or Box can consume it.
-                    self.lastReplyStrokeCount = newStart
-                }
-                return
-            }
-
-            // Local calculator — Companion, or Penpal off. Requires "=".
+            // Local calculator hit — works in Penpal-off, Companion, and Mathematician.
             if let resolved = resolvedHit {
                 self.onPlottableFunctionChange?(GraphPlotter.plottableExpression(from: resolved.hit.expression))
-                // PEN-11 — show the answer immediately, ghosted, while the
-                // confirmation is still pending. The user sees the result the
-                // moment it is known instead of after another interaction.
                 if self.settings.confirmBeforeSolving {
                     self.previewAnswer(answer: resolved.hit.answer,
-                                       placement: placement,
+                                       placement: activePlacement,
                                        sourceStrokes: resolved.strokes)
                 }
                 if self.offerCalculation(expression: resolved.hit.expression,
                                          answer: resolved.hit.answer,
-                                         placement: placement,
+                                         placement: activePlacement,
                                          strokes: resolved.strokes,
                                          variables: resolvedVariables) {
                     releaseAnalyzing = false
@@ -3258,78 +3303,305 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                 return
             }
 
-            if hasEquals {
+            // Plausible arithmetic ending in "=" that couldn't compute cleanly
+            // (likely an OCR slip on a digit): float the editable MathIntentChip.
+            if allowLocalMath && hasEquals && !mathematicianMode {
                 let reviewCandidates = (startsWithContinuationOp && !lineMathCandidates.isEmpty)
                     ? lineMathCandidates : mathCandidates
                 let reviewStrokes = (startsWithContinuationOp && !lineMatesStrokes.isEmpty)
                     ? lineMatesStrokes : inkToRead
                 if let expr = Self.bestEqualsExpression(in: reviewCandidates)
-                    ?? (trimmed.isEmpty ? nil : Self.ensureTrailingEquals(trimmed)) {
-                    // Only offer calculation if it is a plausible arithmetic attempt!
-                    // If it is theory, an equation with free variables (like F=ma or x+y=10),
-                    // or natural prose notes, do NOT pop up an amber calculator chip.
-                    if MathEvaluator.isPlausibleArithmeticAttempt(expr) {
-                        if self.offerCalculation(expression: expr, answer: nil,
-                                                 placement: placement, strokes: reviewStrokes) {
-                            releaseAnalyzing = false
-                        }
-                        return
+                    ?? (trimmed.isEmpty ? nil : Self.ensureTrailingEquals(trimmed)),
+                   MathEvaluator.isPlausibleArithmeticAttempt(expr) {
+                    if self.offerCalculation(expression: expr, answer: nil,
+                                             placement: activePlacement, strokes: reviewStrokes) {
+                        releaseAnalyzing = false
                     }
+                    return
                 }
-                // Never pop up bare "=" chip on theory or notes.
+            }
+
+            // Pause path (`auto == true`): NEVER consume the ink or fire the
+            // brain uninvited. Restore `lastReplyStrokeCount` and offer the
+            // whisper-quiet in-place `InkPromptChip` when the policy approves.
+            if auto {
                 self.lastReplyStrokeCount = newStart
+                self.offerInlinePromptChipIfAppropriate(
+                    text: bestText,
+                    strokes: activeStrokes,
+                    placement: activePlacement,
+                    hasTrailingEquals: hasEquals,
+                    expectedStrokeCount: expectedStrokeCount,
+                    generation: gen
+                )
+                return
+            }
+
+            // Explicit Mathematician tap (`!auto`).
+            if mathematicianMode {
+                if let body = GraphPlotter.functionBody(in: bestText),
+                   self.drawGraph(of: body) {
+                    return
+                }
+                var mathQuery = bestText
+                if hasEquals {
+                    mathQuery = Self.ensureTrailingEquals(bestText)
+                }
+                guard !mathQuery.isEmpty else {
+                    self.lastReplyStrokeCount = newStart
+                    self.onStatus?("Write a problem, then tap Solve or box it.")
+                    return
+                }
+                self.onPlottableFunctionChange?(GraphPlotter.plottableExpression(from: mathQuery))
+                guard self.settings.useBrain else {
+                    self.lastReplyStrokeCount = newStart
+                    self.onStatus?("Solving this needs the brain — enable it in Settings → Behavior.")
+                    return
+                }
+                self.askBrain(mathQuery, placement: activePlacement,
+                              capability: "mathematician", fallbackInk: nil)
                 return
             }
 
             guard self.penpalEnabled else {
-                // Ink written outside Penpal mode is still the user's newest
-                // turn. Do not consume it during the calculator/gesture idle
-                // scan; preserve it so Ask can send it after Penpal is enabled.
                 self.lastReplyStrokeCount = newStart
                 return
             }
 
-            let bestText = (fullLineText?.isEmpty == false ? fullLineText! : trimmed)
-
-            // The idle pass got this far only so the on-device calculator
-            // above could answer "5+5=". Everything below talks to the model,
-            // which is a capability and waits for Ask. Leaving the cursor at
-            // the previous turn is what lets Ask then send exactly this
-            // handwriting.
-            guard !auto else {
-                self.lastReplyStrokeCount = newStart
-                return
-            }
-
-            // Companion below.
+            // Explicit Companion tap (`!auto`).
             if let body = GraphPlotter.functionBody(in: bestText),
                self.drawGraph(of: body) {
                 return
             }
-
-            // Algebra the on-device calculator could not finish ("2x + 5 =")
-            // escalates to the maths brain. This sits BELOW the guard on
-            // purpose: it is a network call, so a pause must not trigger it,
-            // however much it looks like a sibling of the free local answer
-            // just above.
-            if bestText.hasSuffix("="), self.looksLikeMath(bestText),
+            if (bestText.hasSuffix("=") || PenpalInteractionPolicy.isSymbolicMathEquation(bestText)),
+               self.looksLikeMath(bestText),
                self.settings.useBrain {
-                self.askBrain(bestText, placement: placement,
+                self.askBrain(bestText, placement: activePlacement,
                               capability: "mathematician", fallbackInk: nil)
                 return
             }
 
             guard !bestText.isEmpty else {
                 self.lastReplyStrokeCount = newStart
-                self.onStatus?("I couldn’t read that. Try boxing the question, then tap Ask again.")
+                self.onStatus?("I couldn’t read that. Try boxing the question, then ask again.")
                 return
             }
             guard self.settings.useBrain else {
-                self.renderLocalReply(placement: placement, newStrokes: inkToRead)
+                self.renderLocalReply(placement: activePlacement, newStrokes: activeStrokes)
                 return
             }
-            self.askBrain(bestText, placement: placement,
-                          capability: self.settings.capability, fallbackInk: inkToRead)
+            self.askBrain(bestText, placement: activePlacement,
+                          capability: self.settings.capability, fallbackInk: activeStrokes)
+        }
+    }
+
+    // MARK: - In-place prompt cue (`InkPromptChip`)
+
+    /// Evaluates newly paused handwriting through `PenpalInteractionPolicy` and
+    /// floats a quiet action pill right beside the ink when warranted — staying
+    /// completely silent on passive notes or doodle strokes.
+    private func offerInlinePromptChipIfAppropriate(
+        text: String,
+        strokes: [PKStroke],
+        placement: ReplyPlacement,
+        hasTrailingEquals: Bool,
+        expectedStrokeCount: Int,
+        generation: Int
+    ) {
+        guard loadGeneration == generation,
+              penpalEnabled,
+              !smartShapesMode,
+              !isPageEditMode,
+              !brainBusy,
+              !renderer.isWriting,
+              pendingBake == nil,
+              intentChip == nil,
+              canvas.drawing.strokes.count == expectedStrokeCount,
+              snoozedPromptStrokeCount != expectedStrokeCount else {
+            return
+        }
+
+        let plottable = GraphPlotter.plottableExpression(from: text)
+        let isProse = MathEvaluator.isTheoryOrProseContext(text)
+        let mathLike = looksLikeMath(text)
+        let lineCount = InkAnalyzer.clusterLines(strokes).count
+        let isMultiLineMath = lineCount >= 2 && mathLike
+
+        guard let decision = PenpalInteractionPolicy.evaluatePause(
+            text: text,
+            capability: settings.capability,
+            penpalEnabled: penpalEnabled,
+            inlineCueEnabled: settings.showInlinePromptChip,
+            autoFlowEnabled: settings.autoReplyInConversation,
+            hasTrailingEquals: hasTrailingEquals,
+            plottableExpression: plottable,
+            looksLikeMath: mathLike,
+            isTheoryOrProse: isProse,
+            isMultiLineMathWorking: isMultiLineMath
+        ) else {
+            return
+        }
+
+        dismissPromptChip(animated: false, snooze: false)
+        if let plottable {
+            onPlottableFunctionChange?(plottable)
+        }
+
+        let chip = InkPromptChip(decision: decision)
+        let chipGen = loadGeneration
+        chip.onSelect = { [weak self, weak chip] action in
+            guard let self, self.loadGeneration == chipGen else { return }
+            self.promptChip = nil
+            let anchorCanvas = placement.detectedLines
+                .max(by: { $0.rect.maxY < $1.rect.maxY })?.rect ?? placement.newInkBounds
+            let target = self.canvas.convert(
+                CGPoint(x: anchorCanvas.midX, y: anchorCanvas.maxY),
+                to: self
+            )
+            let dispatch = { [weak self] in
+                guard let self, self.loadGeneration == chipGen else { return }
+                self.executePromptAction(
+                    action,
+                    text: text,
+                    strokes: strokes,
+                    placement: placement,
+                    hasTrailingEquals: hasTrailingEquals
+                )
+            }
+            if let chip {
+                chip.dismissToward(target, completion: dispatch)
+            } else {
+                dispatch()
+            }
+        }
+        chip.onDismiss = { [weak self] userInitiated in
+            guard let self else { return }
+            self.promptChip = nil
+            if userInitiated {
+                self.snoozedPromptStrokeCount = self.canvas.drawing.strokes.count
+            }
+        }
+
+        let inkRect = placement.detectedLines
+            .max(by: { $0.rect.maxY < $1.rect.maxY })?.rect ?? placement.newInkBounds
+        let anchor = canvas.convert(inkRect, to: self)
+        let safeTop = max(72, safeAreaInsets.top + 68)
+        let safeBottom = max(bottomChromeInset + 12, 88)
+        chip.present(
+            in: self,
+            near: anchor,
+            visibleRect: bounds,
+            topInset: safeTop,
+            bottomInset: safeBottom
+        )
+        promptChip = chip
+    }
+
+    /// Executes an action chosen from the in-place `InkPromptChip` (or its
+    /// one-shot capability override menu, or conversational Auto-flow).
+    private func executePromptAction(
+        _ action: InkPromptAction,
+        text: String,
+        strokes: [PKStroke],
+        placement: ReplyPlacement,
+        hasTrailingEquals: Bool
+    ) {
+        guard !brainBusy, !renderer.isWriting, pendingBake == nil else {
+            onStatus?("Wait for the current reply to finish.")
+            return
+        }
+        idleTimer?.invalidate()
+        snoozedPromptStrokeCount = nil
+        lastReplyStrokeCount = canvas.drawing.strokes.count
+        TourEventBus.shared.emit(.askTapped)
+
+        switch action {
+        case .graph(let expression):
+            _ = drawGraph(of: expression)
+
+        case .checkWork:
+            let region = strokes.reduce(CGRect.null) { $0.union($1.renderBounds) }
+            checkWorking(in: region, strokes: strokes)
+
+        case .ask(let targetCapability):
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                onStatus?("I couldn’t read that. Try boxing the question.")
+                return
+            }
+
+            switch targetCapability {
+            case "mathematician":
+                let query = hasTrailingEquals ? Self.ensureTrailingEquals(trimmed) : trimmed
+                onPlottableFunctionChange?(GraphPlotter.plottableExpression(from: query))
+                guard settings.useBrain else {
+                    onStatus?("Solving this needs the brain — enable it in Settings → Behavior.")
+                    return
+                }
+                askBrain(query, placement: placement,
+                         capability: "mathematician", fallbackInk: nil)
+
+            case "illustrator":
+                if let body = GraphPlotter.functionBody(in: trimmed),
+                   drawGraph(of: body) {
+                    return
+                }
+                guard settings.useBrain else {
+                    onStatus?("Illustrator needs the brain — enable it in Settings → Behavior.")
+                    return
+                }
+                requestIllustration(trimmed, refusalPlacement: placement)
+
+            case "interactive":
+                guard settings.useBrain else {
+                    onStatus?("Interactive blocks need the brain — enable it in Settings → Behavior.")
+                    return
+                }
+                requestInteractive(trimmed, placement: placement, sourceStrokes: strokes)
+
+            case "language":
+                guard settings.useBrain else {
+                    onStatus?("Language Partner needs the brain — enable it in Settings → Behavior.")
+                    return
+                }
+                requestLanguageTurn(
+                    trimmed,
+                    placement: placement,
+                    sourceBounds: placement.newInkBounds,
+                    sourceStrokes: strokes
+                )
+
+            case "debate":
+                guard settings.useBrain else {
+                    onStatus?("Debate Partner needs the brain — enable it in Settings → Behavior.")
+                    return
+                }
+                requestDebateTurn(trimmed, placement: placement, sourceStrokes: strokes)
+
+            case "arranger":
+                guard settings.useBrain else {
+                    onStatus?("The arranger needs the brain — enable it in Settings → Behavior.")
+                    return
+                }
+                lastReplyBottom = max(lastReplyBottom, placement.newInkBounds.maxY)
+                requestArrangedPage(trimmed)
+
+            default: // "companion"
+                if PenpalAPI.shouldGenerateInteractive(message: trimmed, capability: "companion") {
+                    guard settings.useBrain else {
+                        onStatus?("Interactive blocks need the brain — enable it in Settings → Behavior.")
+                        return
+                    }
+                    requestInteractive(trimmed, placement: placement, sourceStrokes: strokes)
+                    return
+                }
+                guard settings.useBrain else {
+                    renderLocalReply(placement: placement, newStrokes: strokes)
+                    return
+                }
+                askBrain(trimmed, placement: placement,
+                         capability: "companion", fallbackInk: strokes)
+            }
         }
     }
 
@@ -3437,6 +3709,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Debate Partner needs the brain — enable it in Settings → Behavior.")
             return
         }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.requestDebateTurn(message, placement: placement, sourceStrokes: sourceStrokes)
+            }
+            return
+        }
 
         brainBusy = true
         onThinkingChange?(true)
@@ -3491,6 +3769,17 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?(
                 "Language Partner needs the brain — enable it in Settings → Behavior."
             )
+            return
+        }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.requestLanguageTurn(
+                    message,
+                    placement: placement,
+                    sourceBounds: sourceBounds,
+                    sourceStrokes: sourceStrokes
+                )
+            }
             return
         }
 
@@ -3664,6 +3953,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         let usableWidth = max(220, bounds.width - leftMargin - 24)
         guard settings.useBrain else {
             onStatus?("The arranger needs the brain — enable it in Settings → Behavior.")
+            return
+        }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.requestArrangedPage(message)
+            }
             return
         }
         guard !brainBusy, !renderer.isWriting, pendingBake == nil else {
@@ -3894,6 +4189,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Illustrator needs the brain — enable it in Settings → Behavior.")
             return
         }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.requestIllustration(message, refusalPlacement: refusalPlacement)
+            }
+            return
+        }
 
         brainBusy = true
         onThinkingChange?(true)
@@ -3949,6 +4250,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     /// failure" (companion); nil means fail silently with a status (math).
     private func askBrain(_ message: String, placement: ReplyPlacement,
                           capability: String, fallbackInk: [PKStroke]?) {
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.askBrain(message, placement: placement, capability: capability, fallbackInk: fallbackInk)
+            }
+            return
+        }
         onThinkingChange?(true)
         onWritingStateChange?(true)
         onStatus?("")
@@ -4005,6 +4312,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?(
                 "Interactive blocks need the brain — enable it in Settings → Behavior."
             )
+            return
+        }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.requestInteractive(message, placement: placement, sourceStrokes: sourceStrokes)
+            }
             return
         }
         onThinkingChange?(true)
@@ -4169,7 +4482,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         _ view: CodeBlockView,
         diagnostics: [InteractiveRuntimeDiagnostic]
     ) {
-        guard settings.useBrain else {
+        guard settings.isCloudAIAuthorized else {
             view.automaticRepairFailed()
             return
         }
@@ -4274,6 +4587,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
 
         clearIntentChip(endAnalyzing: false)
+        dismissPromptChip(animated: false, snooze: false)
         let body = query.hasSuffix("=") ? String(query.dropLast()) : query
         let shown = body.trimmingCharacters(in: .whitespacesAndNewlines)
         let needsReview = answer == nil
@@ -4591,6 +4905,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
               let box = InkAnalyzer.detectProblemBox(all: all, newStart: newStart) else {
             return false
         }
+        dismissPromptChip(animated: false, snooze: false)
         TourEventBus.shared.emit(.boxDrawn)
         switch settings.capability {
         case "mathematician":
@@ -4649,6 +4964,16 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             if self.settings.capability == "companion" || self.settings.capability == "illustrator",
                let body = GraphPlotter.functionBody(in: text),
                self.drawGraph(of: body) {
+                return
+            }
+            // Boxing a math equation in Companion escalates cleanly to the full
+            // vision-math solver so stacked fractions/exponents never suffer OCR loss.
+            if self.settings.capability == "companion",
+               !MathEvaluator.isTheoryOrProseContext(text),
+               (text.hasSuffix("=") || PenpalInteractionPolicy.isSymbolicMathEquation(text)),
+               self.looksLikeMath(text),
+               self.settings.useBrain {
+                self.solveBoxedProblem(box, all: all)
                 return
             }
             guard self.settings.useBrain else {
@@ -4811,6 +5136,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             abandonPendingBox()
             setReadingBanner(false)
             onStatus?("Boxed problems need the brain — enable it in Settings → Behavior.")
+            return
+        }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.solveBoxedProblem(box, all: all)
+            }
             return
         }
         // The picture is a CROP of the boxed region — every stroke visible
@@ -5030,6 +5361,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Checking working needs the brain — enable it in Settings → Behavior.")
             return
         }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.checkWorking(in: content, strokes: all)
+            }
+            return
+        }
         let region = content.insetBy(dx: -10, dy: -10)
         guard let png = Self.renderInkImage(strokes: all, region: region) else {
             onStatus?("Couldn't read that working.")
@@ -5145,6 +5482,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
         guard settings.useBrain else {
             onStatus?("Worksheets need the brain — enable it in Settings → Behavior.")
+            return
+        }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.solveWorksheet(in: region)
+            }
             return
         }
         let padded = region.insetBy(dx: -10, dy: -10)
@@ -5289,6 +5632,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Vision needs the brain — enable it in Settings → Behavior.")
             return
         }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.respondToExternalPhoto(rawImage, prompt: prompt)
+            }
+            return
+        }
         guard !brainBusy, !renderer.isWriting, pendingBake == nil else {
             onStatus?("Wait for the current reply to finish.")
             return
@@ -5431,6 +5780,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
         guard settings.useBrain else {
             onStatus?("Photo import needs the brain — enable it in Settings → Behavior.")
+            return
+        }
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent { [weak self] in
+                self?.importPhotoPage(rawImage)
+            }
             return
         }
         // A camera photo's backing CGImage is frequently stored rotated, with

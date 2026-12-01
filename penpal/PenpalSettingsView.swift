@@ -15,7 +15,9 @@ struct PenpalSettingsView: View {
     @State private var tab: Tab = .style
     @State private var health: PenpalAPI.VerificationHealth?
     @State private var isCheckingHealth = true
+    #if DEBUG
     @State private var accessToken = PenpalAPI.accessToken
+    #endif
     @StateObject private var hands = HandProfiles.shared
     @State private var newHandName = ""
     @State private var showInsights = false
@@ -31,7 +33,12 @@ struct PenpalSettingsView: View {
     @State private var showBackupImporter = false
     @State private var pendingBackupURL: URL?
     @State private var showRestoreConfirm = false
+    @State private var showAIConsentSheet = false
+    @State private var showPrivacyInfo = false
+    @State private var showReportIssue = false
+    #if DEBUG
     @State private var showAdvancedServer = (HandwritingSettings.bundledAPIBaseURL == nil)
+    #endif
     @State private var previewText = "Today is a good day."
     var onStatus: (String) -> Void
     var tourMode = false
@@ -199,7 +206,7 @@ struct PenpalSettingsView: View {
                     pendingBackupURL = nil
                 }
             } message: {
-                Text("This adds notes that aren’t already on this iPad. It never replaces or deletes your current notes.")
+                Text("This adds notes that aren’t already on this device. It never replaces or deletes your current notes.")
             }
             .alert("Couldn’t import", isPresented: Binding(
                 get: { importError != nil },
@@ -211,6 +218,32 @@ struct PenpalSettingsView: View {
             }
             .fullScreenCover(isPresented: $showDemoRecorder) {
                 DemoStrokeRecorder()
+            }
+            .sheet(isPresented: $showAIConsentSheet) {
+                AIConsentView(
+                    onAllow: {
+                        settings.grantCloudAIConsent()
+                        showAIConsentSheet = false
+                    },
+                    onDecline: {
+                        settings.useBrain = false
+                        showAIConsentSheet = false
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationBackground(Pen.paper)
+            }
+            .sheet(isPresented: $showPrivacyInfo) {
+                PenpalPrivacyInfoView(settings: settings, onStatus: onStatus)
+                    .presentationDetents([.medium, .large])
+                    .presentationBackground(Pen.paper)
+            }
+            .sheet(isPresented: $showReportIssue) {
+                PenpalReportIssueView { notice in
+                    onStatus(notice)
+                }
+                .presentationDetents([.medium])
+                .presentationBackground(Pen.paper)
             }
         }
     }
@@ -578,20 +611,32 @@ struct PenpalSettingsView: View {
         // out unchecked the user should hear it from us, not discover it.
         Section {
             HStack(spacing: 10) {
-                Image(systemName: health.map { $0.isHealthy ? "checkmark.seal.fill"
-                                                            : "exclamationmark.triangle.fill" }
-                      ?? "questionmark.circle")
-                    .foregroundStyle(health.map { $0.isHealthy ? Pen.inkPositive : Pen.inkCaution }
-                                     ?? Pen.inkFaded)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(health?.summary ?? (isCheckingHealth ? "Checking…" : "Couldn't reach brain right now."))
-                        .font(.subheadline)
-                    if let health, health.solves > 0 {
-                        Text("\(health.solves) solved · \(health.cas_hits) computed exactly"
-                             + (health.corrections_applied > 0
-                                ? " · \(health.corrections_applied) rewritten" : ""))
+                if !settings.isCloudAIAuthorized {
+                    Image(systemName: "lock.shield")
+                        .foregroundStyle(Pen.inkFaded)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(settings.useBrain ? "Cloud AI waiting for your consent" : "Offline — on-device math active")
+                            .font(.subheadline)
+                        Text("No cloud requests are sent until Cloud AI is enabled and approved.")
                             .font(.caption)
                             .foregroundStyle(Pen.inkFaded)
+                    }
+                } else {
+                    Image(systemName: health.map { $0.isHealthy ? "checkmark.seal.fill"
+                                                                : "exclamationmark.triangle.fill" }
+                          ?? "questionmark.circle")
+                        .foregroundStyle(health.map { $0.isHealthy ? Pen.inkPositive : Pen.inkCaution }
+                                         ?? Pen.inkFaded)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(health?.summary ?? (isCheckingHealth ? "Checking…" : "Couldn't reach brain right now."))
+                            .font(.subheadline)
+                        if let health, health.solves > 0 {
+                            Text("\(health.solves) solved · \(health.cas_hits) computed exactly"
+                                 + (health.corrections_applied > 0
+                                    ? " · \(health.corrections_applied) rewritten" : ""))
+                                .font(.caption)
+                                .foregroundStyle(Pen.inkFaded)
+                        }
                     }
                 }
                 Spacer()
@@ -602,19 +647,38 @@ struct PenpalSettingsView: View {
         } footer: {
             Text("Every solution is re-derived by a second, independent pass before it's written. Exact results come from a computer-algebra engine where possible.")
         }
-        .task(id: settings.apiBaseURL) {
+        .task(id: "\(settings.apiBaseURL)|\(settings.isCloudAIAuthorized)") {
+            guard settings.isCloudAIAuthorized else {
+                health = nil
+                isCheckingHealth = false
+                return
+            }
             isCheckingHealth = true
             health = await PenpalAPI.verificationHealth(baseURL: settings.apiBaseURL)
             isCheckingHealth = false
         }
 
         Section {
-            Toggle("Penpal Cloud Brain", isOn: $settings.useBrain)
+            Toggle("Penpal Cloud Brain", isOn: Binding(
+                get: { settings.isCloudAIAuthorized },
+                set: { wantOn in
+                    if wantOn {
+                        if settings.aiCloudConsentGranted {
+                            settings.useBrain = true
+                        } else {
+                            showAIConsentSheet = true
+                        }
+                    } else {
+                        settings.useBrain = false
+                    }
+                }
+            ))
             Button("Reset conversation") {
                 ConversationStore.shared.reset()
                 onStatus("Conversation cleared.")
             }
-            DisclosureGroup("Custom server (advanced)", isExpanded: $showAdvancedServer) {
+            #if DEBUG
+            DisclosureGroup("Custom server (debug)", isExpanded: $showAdvancedServer) {
                 TextField("Worker / API base URL", text: $settings.apiBaseURL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -634,10 +698,11 @@ struct PenpalSettingsView: View {
                     }
                 }
             }
+            #endif
         } header: {
             Label("Brain", systemImage: "brain.head.profile")
         } footer: {
-            Text("Penpal reads your handwriting on-device and uses the Penpal Cloud Brain for conversation, step-by-step math verification, illustrations, and interactive blocks. When turned off, instant on-device math still works offline.")
+            Text("Penpal reads your handwriting on-device and sends only the prompts or photos you submit to Google Gemini via Penpal's server. When turned off, instant on-device math still works offline.")
         }
 
         Section {
@@ -668,6 +733,14 @@ struct PenpalSettingsView: View {
         }
 
         Section {
+            Toggle("In-place action pill", isOn: $settings.showInlinePromptChip)
+            Text("Floats a quiet action pill right beside questions, equations, and prompts so you can tap at your pen tip without reaching for the bottom dock. Passive notes stay silent.")
+                .font(Pen.caption)
+                .foregroundStyle(Pen.inkFaded)
+            Toggle("Auto-reply in conversation", isOn: $settings.autoReplyInConversation)
+            Text("In Companion, Language Partner, and Debate Partner, replies automatically after a calm pause with a brief countdown beside your ink — keep writing to cancel.")
+                .font(Pen.caption)
+                .foregroundStyle(Pen.inkFaded)
             Picker("Writing indicator", selection: $settings.writingIndicator) {
                 ForEach(PenpalWritingIndicator.allCases) { indicator in
                     Text(indicator.title).tag(indicator)
@@ -701,7 +774,7 @@ struct PenpalSettingsView: View {
         } header: {
             Label("Replies", systemImage: "arrowshape.turn.up.left")
         } footer: {
-            Text("Penpal never replies on its own. Tap Ask, or box a question, to send it — pausing while you write is never treated as sending. This controls how the reply is drawn once you do.")
+            Text("Tap the pill beside your ink, draw a box around any note, or use the dock button. Heavy modes (Illustrator, Interactive, Arranger) always wait for your tap or box.")
         }
 
         Section {
@@ -724,6 +797,28 @@ struct PenpalSettingsView: View {
         } footer: {
             Text("Gestures: 2-finger tap or 3-finger swipe left to undo · 3-finger tap or swipe right to redo · draw & hold to snap geometric shapes · scribble over a term or strike through ink to erase · box a problem to send · double-underline your working to have it checked.")
         }
+
+        Section {
+            Button {
+                showPrivacyInfo = true
+            } label: {
+                Label("Privacy & AI Data", systemImage: "hand.raised")
+            }
+            Button {
+                showReportIssue = true
+            } label: {
+                Label("Report an AI Output", systemImage: "flag")
+            }
+            LabeledContent("Version", value: Self.appVersionLabel)
+        } header: {
+            Label("Privacy & about", systemImage: "info.circle")
+        }
+    }
+
+    private static var appVersionLabel: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        return "\(short) (\(build))"
     }
 
     // MARK: - Glyph bank transfer
@@ -733,19 +828,7 @@ struct PenpalSettingsView: View {
     /// Copies a security-scoped picker URL into tmp so later dialogs don't
     /// race the scope being revoked.
     private static func stagingCopy(of url: URL) throws -> URL {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        let ext = url.pathExtension.isEmpty
-            ? PersonalFontStore.glyphBankExtension
-            : url.pathExtension
-        let stem = url.deletingPathExtension().lastPathComponent
-        let dest = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(8)).\(ext)")
-        if FileManager.default.fileExists(atPath: dest.path) {
-            try FileManager.default.removeItem(at: dest)
-        }
-        try FileManager.default.copyItem(at: url, to: dest)
-        return dest
+        try PenpalDocumentImport.stagingCopy(of: url)
     }
 
     private func exportActiveGlyphs() {
@@ -785,21 +868,7 @@ struct PenpalSettingsView: View {
         }
         do {
             let summary = try notes.restoreNotebookBackup(from: url)
-            var message = "Restored \(summary.importedNotes) note"
-                + (summary.importedNotes == 1 ? "" : "s")
-            if summary.importedFolders > 0 {
-                message += " and \(summary.importedFolders) folder"
-                    + (summary.importedFolders == 1 ? "" : "s")
-            }
-            if summary.skippedExistingNotes > 0 {
-                message += ". \(summary.skippedExistingNotes) existing note"
-                    + (summary.skippedExistingNotes == 1 ? " was" : "s were") + " kept"
-            }
-            if summary.skippedMissingAttachments > 0 {
-                message += ". \(summary.skippedMissingAttachments) missing attachment"
-                    + (summary.skippedMissingAttachments == 1 ? " was" : "s were") + " skipped"
-            }
-            onStatus(message + ".")
+            onStatus(PenpalDocumentImport.formatRestoreSummary(summary))
         } catch {
             importError = error.localizedDescription
         }

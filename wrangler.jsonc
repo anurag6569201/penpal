@@ -20,7 +20,7 @@
   "vars": {
     "GEMINI_MODEL": "gemini-2.5-flash",
     "GEMINI_IMAGE_MODEL": "gemini-2.5-flash-image",
-    "GEMINI_DETAILED_IMAGE_MODEL": "gemini-3-pro-image",
+    "GEMINI_DETAILED_IMAGE_MODEL": "gemini-2.5-flash-image",
     "ILLUSTRATOR_TRACE_ENABLED": "true",
     "RATE_LIMIT_PER_MINUTE": "20",
     "RATE_LIMIT_PER_DAY": "500"
