@@ -10,17 +10,37 @@ enum PenpalAPI {
     /// runs open with PENPAL_DEV=1); required once the server is deployed.
     /// Stored in the keychain-backed defaults rather than compiled in, so it
     /// can be rotated without shipping a build.
+    static func cleanToken(_ raw: String?) -> String {
+        var trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""))
+            || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'")),
+           trimmed.count >= 2 {
+            trimmed = String(trimmed.dropFirst().dropLast())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if trimmed.isEmpty
+            || trimmed.hasPrefix("$(")
+            || trimmed.hasPrefix("${")
+            || trimmed == "your_penpal_access_token_here" {
+            return ""
+        }
+        return trimmed
+    }
+
     static var accessToken: String {
         get {
-            if let saved = UserDefaults.standard.string(forKey: "penpal.accessToken"),
-               !saved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return saved
-            }
-            let bundled = (Bundle.main.object(forInfoDictionaryKey: "PENPAL_ACCESS_TOKEN") as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return bundled.hasPrefix("$(") ? "" : bundled
+            let saved = cleanToken(UserDefaults.standard.string(forKey: "penpal.accessToken"))
+            if !saved.isEmpty { return saved }
+            return cleanToken(Bundle.main.object(forInfoDictionaryKey: "PENPAL_ACCESS_TOKEN") as? String)
         }
-        set { UserDefaults.standard.set(newValue, forKey: "penpal.accessToken") }
+        set {
+            let cleaned = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.isEmpty {
+                UserDefaults.standard.removeObject(forKey: "penpal.accessToken")
+            } else {
+                UserDefaults.standard.set(cleaned, forKey: "penpal.accessToken")
+            }
+        }
     }
 
     /// Anonymous per-install identifier so the Cloudflare Worker rate-limits per
@@ -35,10 +55,28 @@ enum PenpalAPI {
         return fresh
     }
 
+    /// Validated endpoint URL builder — rejects empty, whitespace-only, or
+    /// schemeless base URLs upfront with `.badURL` instead of sending relative
+    /// paths into `URLSession`.
+    static func endpoint(_ path: String, baseURL: String) throws -> URL {
+        let cleanBase = baseURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleanBase.isEmpty,
+              let components = URLComponents(string: cleanBase + path),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = components.host, !host.isEmpty,
+              let url = components.url else {
+            throw APIError.badURL
+        }
+        return url
+    }
+
     /// Applies auth headers to every outgoing request.
     private static func authorize(_ request: inout URLRequest) {
         request.setValue(deviceId, forHTTPHeaderField: "X-Penpal-Device-Id")
-        let token = accessToken.trimmingCharacters(in: .whitespaces)
+        let token = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return }
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
@@ -110,10 +148,7 @@ enum PenpalAPI {
         customMood: String = "",
         mathDetail: String = "compact"
     ) async throws -> String {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/chat/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/chat/", baseURL: baseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -182,10 +217,7 @@ enum PenpalAPI {
         language: String,
         mathDetail: String
     ) async throws -> InteractiveBlockResponse {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/interactive/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/interactive/", baseURL: baseURL)
 
         struct Body: Encodable {
             let message: String
@@ -252,10 +284,7 @@ enum PenpalAPI {
         illustrationQuality: String,
         pageWidth: CGFloat
     ) async throws -> ArrangedPageResponse {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/arrange/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/arrange/", baseURL: baseURL)
 
         struct Body: Encodable {
             let message: String
@@ -316,10 +345,7 @@ enum PenpalAPI {
         diagnostics: [InteractiveRuntimeDiagnostic],
         baseURL: String
     ) async throws -> InteractiveBlockResponse {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/interactive/repair/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/interactive/repair/", baseURL: baseURL)
         struct Body: Encodable {
             let title: String
             let html: String
@@ -370,10 +396,7 @@ enum PenpalAPI {
         baseURL: String,
         mathDetail: String = "compact"
     ) async throws -> String {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/solve-math/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/solve-math/", baseURL: baseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -461,10 +484,7 @@ enum PenpalAPI {
         baseURL: String,
         mathDetail: String = "compact"
     ) async throws -> [WorksheetProblem] {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/worksheet/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/worksheet/", baseURL: baseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -531,10 +551,7 @@ enum PenpalAPI {
         pngData: Data,
         baseURL: String
     ) async throws -> [ImportedBlock] {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/import-page/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/import-page/", baseURL: baseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -688,10 +705,7 @@ enum PenpalAPI {
         quality: String = "detailed",
         baseURL: String
     ) async throws -> Illustration {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/illustrate/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/illustrate/", baseURL: baseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -743,10 +757,7 @@ enum PenpalAPI {
         quality: String = "detailed",
         baseURL: String
     ) async throws -> Illustration {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/trace-image/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/trace-image/", baseURL: baseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -823,10 +834,7 @@ enum PenpalAPI {
         history: [ChatRequest.Turn],
         baseURL: String
     ) async throws -> LanguageTurn {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/language-turn/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/language-turn/", baseURL: baseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -887,10 +895,7 @@ enum PenpalAPI {
         history: [ChatRequest.Turn],
         baseURL: String
     ) async throws -> DebateTurn {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/debate-turn/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/debate-turn/", baseURL: baseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -968,10 +973,7 @@ enum PenpalAPI {
         history: [ChatRequest.Turn],
         baseURL: String
     ) async throws -> VisionTurn {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/vision-turn/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/vision-turn/", baseURL: baseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -1059,10 +1061,7 @@ enum PenpalAPI {
     }
 
     static func checkWork(pngData: Data, baseURL: String) async throws -> WorkMarking {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/check-work/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/check-work/", baseURL: baseURL)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -1119,11 +1118,12 @@ enum PenpalAPI {
         mathDetail: String = "compact"
     ) -> AsyncThrowingStream<SolveEvent, Error> {
         AsyncThrowingStream { continuation in
-            Task {
-                let trimmed = baseURL.trimmingCharacters(
-                    in: CharacterSet(charactersIn: "/"))
-                guard let url = URL(string: trimmed + "/api/solve-stream/") else {
-                    continuation.finish(throwing: APIError.badURL)
+            let task = Task {
+                let url: URL
+                do {
+                    url = try endpoint("/api/solve-stream/", baseURL: baseURL)
+                } catch {
+                    continuation.finish(throwing: error)
                     return
                 }
                 var request = URLRequest(url: url)
@@ -1154,6 +1154,7 @@ enum PenpalAPI {
                     }
 
                     for try await line in bytes.lines {
+                        if Task.isCancelled { break }
                         guard line.hasPrefix("data: ") else { continue }
                         let payload = String(line.dropFirst(6))
                         guard let data = payload.data(using: .utf8),
@@ -1176,6 +1177,9 @@ enum PenpalAPI {
                     continuation.finish(throwing: APIError.transport(error))
                 }
             }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
         }
     }
 
@@ -1191,10 +1195,7 @@ enum PenpalAPI {
     static func practice(topic: String, mistake: String, difficulty: String,
                          domain: String = "math",
                          baseURL: String) async throws -> PracticeProblem {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/practice/") else {
-            throw APIError.badURL
-        }
+        let url = try endpoint("/api/practice/", baseURL: baseURL)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1207,6 +1208,7 @@ enum PenpalAPI {
             let difficulty: String
             let domain: String
         }
+        struct ErrorBody: Decodable { let error: String? }
         request.httpBody = try JSONEncoder().encode(
             Body(topic: topic, mistake: mistake, difficulty: difficulty,
                  domain: domain))
@@ -1220,7 +1222,8 @@ enum PenpalAPI {
         }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
-            throw APIError.http(code, String(data: data, encoding: .utf8) ?? "no body")
+            let parsed = try? JSONDecoder().decode(ErrorBody.self, from: data)
+            throw APIError.http(code, parsed?.error ?? String(data: data, encoding: .utf8) ?? "no body")
         }
         return try JSONDecoder().decode(PracticeProblem.self, from: data)
     }
@@ -1264,8 +1267,7 @@ enum PenpalAPI {
     }
 
     static func verificationHealth(baseURL: String) async -> VerificationHealth? {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/health/") else { return nil }
+        guard let url = try? endpoint("/api/health/", baseURL: baseURL) else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 6
         guard let (data, response) = try? await URLSession.shared.data(for: request),
@@ -1276,8 +1278,7 @@ enum PenpalAPI {
     }
 
     static func health(baseURL: String) async -> Bool {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: trimmed + "/api/health/") else { return false }
+        guard let url = try? endpoint("/api/health/", baseURL: baseURL) else { return false }
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
         do {

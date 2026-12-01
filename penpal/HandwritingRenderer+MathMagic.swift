@@ -78,10 +78,11 @@ extension HandwritingRenderer {
         let gen = celebrateGeneration
         var samples: [CGPoint] = []
         for stroke in strokes {
+            let tx = stroke.transform
             let pts = Array(stroke.path.interpolatedPoints(by: .distance(6)))
             let step = max(1, pts.count / 8)
             for i in stride(from: 0, to: pts.count, by: step) {
-                samples.append(pts[i].location)
+                samples.append(pts[i].location.applying(tx))
             }
         }
         if samples.count > 36 {
@@ -140,8 +141,9 @@ extension HandwritingRenderer {
 
         var samples: [CGPoint] = []
         for stroke in strokes {
+            let tx = stroke.transform
             for p in stroke.path.interpolatedPoints(by: .distance(5)) {
-                samples.append(p.location)
+                samples.append(p.location.applying(tx))
             }
         }
         if samples.count > 48 {
@@ -195,10 +197,7 @@ extension HandwritingRenderer {
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05) { [weak self] in
-            guard let self, self.celebrateGeneration == gen else {
-                completion?()
-                return
-            }
+            guard let self, self.celebrateGeneration == gen else { return }
             self.cancelCelebrate()
             completion?()
         }

@@ -4,25 +4,13 @@
 //
 //  PEN-12 — offline queue and graceful retry.
 //
-//  Handwriting is slow and deliberate. A typed message lost to a dropped
-//  connection costs a few seconds to retype; a page of worked-out algebra
-//  lost the same way costs minutes and a lot of goodwill. That asymmetry is
-//  the whole justification for this file.
-//
-//  Design:
-//    * Only genuinely OFFLINE failures are queued. A 500 or a bad token will
-//      fail identically on retry, so queueing them just delays honest news.
-//    * Retries back off exponentially and give up after a bounded number of
-//      attempts. An item that can never succeed must not retry forever.
-//    * The queue survives relaunch, because "I'll answer as soon as we're
-//      back" has to remain true if the app is closed in between.
-//    * Sends are serialised. Two replies arriving at once would fight over
-//      where to write on the page.
+//  Persisted to Application Support (`penpal_outbox.json`) rather than
+//  `UserDefaults.standard` so multi-megabyte `.solveMath` PNGs never bloat or
+//  stall `CFPreferences`.
 //
 
 import Foundation
 import Network
-// @Published / ObservableObject — the banner observes pending state.
 import Combine
 
 @MainActor
@@ -46,10 +34,18 @@ final class Outbox: ObservableObject {
         let mood: String
         let customMood: String
         let mathDetail: String
+        var noteID: UUID?
+        var conversationId: String?
         var attempts: Int
 
-        init(kind: Kind, payload: String, capability: String, mood: String,
-             customMood: String, mathDetail: String) {
+        init(kind: Kind,
+             payload: String,
+             capability: String,
+             mood: String,
+             customMood: String,
+             mathDetail: String,
+             noteID: UUID? = nil,
+             conversationId: String? = nil) {
             self.id = UUID()
             self.kind = kind
             self.createdAt = Date()
@@ -58,6 +54,8 @@ final class Outbox: ObservableObject {
             self.mood = mood
             self.customMood = customMood
             self.mathDetail = mathDetail
+            self.noteID = noteID
+            self.conversationId = conversationId
             self.attempts = 0
         }
     }
@@ -75,22 +73,25 @@ final class Outbox: ObservableObject {
 
     private let monitor = NWPathMonitor()
     private var isDraining = false
-    private let storeKey = "penpal.outbox.v1"
+    private let legacyStoreKey = "penpal.outbox.v1"
+    private let saver = DebouncedSaver(delay: 0.25)
+
+    private static var fileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory,
+                                            in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: base,
+                                                 withIntermediateDirectories: true)
+        return base.appendingPathComponent("penpal_outbox.json")
+    }
 
     private init() {
         load()
         monitor.pathUpdateHandler = { [weak self] path in
-            // Unwrap once, outside the Task: a weak reference captured into a
-            // nested closure reads as a mutable capture under strict
-            // concurrency checking, even though it's only ever read. Binding
-            // it to a plain `let` here, then handing that into the hop to
-            // MainActor, is the pattern Swift 6 wants.
             guard let self else { return }
             Task { @MainActor in
                 let online = path.status == .satisfied
                 let cameBack = online && !self.isOnline
                 self.isOnline = online
-                // Coming back online is the moment this whole file exists for.
                 if cameBack { self.drain() }
             }
         }
@@ -102,21 +103,34 @@ final class Outbox: ObservableObject {
     // MARK: - Queueing
 
     /// Keeps work that failed because we were offline. Returns false when the
-    /// failure wasn't a connectivity problem — the caller should then show the
-    /// real error rather than promising to retry something that can't succeed.
+    /// failure wasn't a connectivity problem.
     @discardableResult
     func enqueueIfOffline(_ item: Item, error: Error) -> Bool {
         guard PenpalError.isOffline(error) else { return false }
-        enqueue(item)
+        var tagged = item
+        if tagged.noteID == nil {
+            tagged.noteID = NotesStore.shared.selectedNoteID
+        }
+        if tagged.conversationId == nil {
+            tagged.conversationId = ConversationStore.shared.conversationId
+        }
+        enqueue(tagged)
         return true
     }
 
     func enqueue(_ item: Item) {
-        // A page's worth of pending work is plenty; beyond that the oldest
-        // items are stale enough that the user has moved on.
         pending.append(item)
         if pending.count > 20 { pending.removeFirst(pending.count - 20) }
         persist()
+        // If `NWPathMonitor` still considers the path satisfied (e.g. a dropped
+        // TCP socket or transient host reachability hiccup), schedule a retry
+        // drain so the item doesn't stall forever waiting for a path transition.
+        if isOnline, !isDraining {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                self?.drain()
+            }
+        }
     }
 
     func clear() {
@@ -127,12 +141,6 @@ final class Outbox: ObservableObject {
     // MARK: - Draining
 
     /// Try everything waiting, oldest first, one at a time.
-    ///
-    /// `settings` defaults to `nil` rather than `= .shared` directly: a
-    /// MainActor-isolated static used as a default-argument expression is
-    /// evaluated as if from a nonisolated context under Swift 6, even though
-    /// this whole method is MainActor-isolated. Resolving it in the body
-    /// sidesteps that.
     func drain(settings: HandwritingSettings? = nil) {
         let settings = settings ?? .shared
         guard !isDraining, isOnline, !pending.isEmpty else { return }
@@ -144,24 +152,30 @@ final class Outbox: ObservableObject {
             while let item = pending.first, isOnline {
                 do {
                     let reply = try await send(item, settings: settings)
-                    pending.removeFirst()
+                    pending.removeAll { $0.id == item.id }
                     persist()
                     onReply?(item, reply)
+                    // Give the handwriting renderer breathing room if a second
+                    // queued item is waiting right behind this one.
+                    if !pending.isEmpty {
+                        try? await Task.sleep(for: .seconds(1.2))
+                    }
                 } catch {
-                    var updated = item
+                    guard let idx = pending.firstIndex(where: { $0.id == item.id }) else {
+                        continue
+                    }
+                    var updated = pending[idx]
                     updated.attempts += 1
 
-                    // Permanent failures and exhausted retries leave the queue,
-                    // so one bad item can't block everything behind it.
                     if !PenpalError.isTransient(error)
                         || updated.attempts >= Self.maxAttempts {
-                        pending.removeFirst()
+                        pending.remove(at: idx)
                         persist()
                         onGaveUp?(updated)
                         continue
                     }
 
-                    pending[0] = updated
+                    pending[idx] = updated
                     persist()
                     let delay = pow(2.0, Double(updated.attempts - 1))
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -173,11 +187,12 @@ final class Outbox: ObservableObject {
     private func send(_ item: Item,
                       settings: HandwritingSettings) async throws -> String {
         let store = ConversationStore.shared
+        let convID = item.conversationId ?? store.conversationId
         switch item.kind {
         case .chat:
             let reply = try await PenpalAPI.chat(
                 message: item.payload,
-                conversationId: store.conversationId,
+                conversationId: convID,
                 history: store.historyForAPI(),
                 baseURL: settings.apiBaseURL,
                 capability: item.capability,
@@ -206,19 +221,29 @@ final class Outbox: ObservableObject {
     // MARK: - Persistence
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(pending) else { return }
-        UserDefaults.standard.set(data, forKey: storeKey)
+        let snapshot = pending
+        let url = Self.fileURL
+        saver.schedule {
+            DebouncedSaver.write(snapshot, to: url, label: "Outbox")
+        }
     }
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: storeKey),
-              let decoded = try? JSONDecoder().decode([Item].self, from: data)
-        else { return }
-        // Anything older than a day is no longer wanted — the user has long
-        // since moved on, and writing a stale answer onto a new page is worse
-        // than dropping it.
         let cutoff = Date().addingTimeInterval(-86_400)
-        pending = decoded.filter { $0.createdAt > cutoff }
-        if pending.count != decoded.count { persist() }
+        if let data = try? Data(contentsOf: Self.fileURL),
+           let decoded = try? JSONDecoder().decode([Item].self, from: data) {
+            pending = decoded.filter { $0.createdAt > cutoff }
+            if pending.count != decoded.count { persist() }
+            return
+        }
+        // One-time migration off UserDefaults.
+        if let legacy = UserDefaults.standard.data(forKey: legacyStoreKey),
+           let decoded = try? JSONDecoder().decode([Item].self, from: legacy) {
+            pending = decoded.filter { $0.createdAt > cutoff }
+            if let encoded = try? JSONEncoder().encode(pending),
+               (try? encoded.write(to: Self.fileURL, options: .atomic)) != nil {
+                UserDefaults.standard.removeObject(forKey: legacyStoreKey)
+            }
+        }
     }
 }

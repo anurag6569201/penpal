@@ -194,7 +194,7 @@ def transcribe_math(image_bytes: bytes, mime_type: str = "image/png") -> str:
         raise GeminiError(str(exc)) from exc
 
     _account(settings.GEMINI_MODEL, response)
-    text = (getattr(response, "text", None) or "").strip()
+    text = _extract_text(response).strip()
     # Strip any stray fences/labels; keep the expression on one line.
     if text.startswith("```"):
         lines = text.splitlines()
@@ -234,11 +234,14 @@ def _agrees_with_cas(draft: str, cas_value: str) -> bool:
     if not wanted:
         return False
 
-    # Strip leading "Ans:" / "Answer:" and optional variable prefix ("x =").
+    # Strip leading "Ans:" / "Answer:", trailing decimal approximation ("≈ 0.667"),
+    # and at most one leading variable assignment ("x ="). If another "=" remains
+    # (e.g. "Ans: 2 + 2 = 5"), decline so the referee verifies the equality.
     rhs = re.sub(r"^\s*ans(?:wer)?\s*:?\s*", "", tail, flags=re.IGNORECASE).strip()
-    rhs = rhs.rstrip(".")
+    rhs = rhs.split("≈", 1)[0].strip().rstrip(".")
+    rhs = re.sub(r"^[A-Za-z]\w*\s*=\s*", "", rhs).strip()
     if "=" in rhs:
-        rhs = rhs.split("=")[-1].strip()
+        return False
 
     got = tokenize(rhs)
     return got == wanted
@@ -452,6 +455,10 @@ def _verify_math(
 
     # JSON mode + zero thinking budget: the referee must spend its tokens on
     # the verdict, not on visible reasoning that truncates the JSON.
+    verify_model = (
+        (getattr(settings, "GEMINI_VERIFY_MODEL", "") or "").strip()
+        or settings.GEMINI_MODEL
+    )
     base = dict(
         system_instruction=MATH_VERIFIER_PROMPT,
         temperature=0.0,
@@ -460,7 +467,7 @@ def _verify_math(
     )
     try:
         response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
+            model=verify_model,
             contents=contents,
             config=types.GenerateContentConfig(
                 **base,
@@ -471,7 +478,7 @@ def _verify_math(
         if not any(k in str(exc).lower() for k in ("thinking", "response_mime")):
             raise
         response = client.models.generate_content(
-            model=settings.GEMINI_MODEL,
+            model=verify_model,
             contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=MATH_VERIFIER_PROMPT,
@@ -480,7 +487,7 @@ def _verify_math(
             ),
         )
 
-    _account(settings.GEMINI_MODEL, response)
+    _account(verify_model, response)
     text = _extract_text(response).strip()
     if text.startswith("```"):
         lines = text.splitlines()
@@ -490,7 +497,7 @@ def _verify_math(
     except json.JSONDecodeError:
         # Salvage: first {...} block, then a raw-text sniff. Truncated output
         # must never take down the reply — worst case we call it correct.
-        telemetry.record(telemetry.VERIFY_SALVAGED, text[:120])
+        telemetry.record(telemetry.VERIFY_SALVAGED, "salvaged_json")
         m = re.search(r"\{.*\}", text, re.S)
         verdict = None
         if m:
@@ -499,7 +506,7 @@ def _verify_math(
             except json.JSONDecodeError:
                 verdict = None
         if verdict is None:
-            wrong = '"verdict"' in text and '"wrong"' in text
+            wrong = bool(re.search(r'"verdict"\s*:\s*"wrong"', text, re.I))
             reason_m = re.search(r'"reason"\s*:\s*"([^"]*)', text)
             verdict = {
                 "verdict": "wrong" if wrong else "correct",
@@ -690,17 +697,56 @@ def _strip_json_fences(text: str) -> str:
     return body.rsplit("```", 1)[0].strip() if body.endswith("```") else body.strip()
 
 
-def _scan_json(text: str) -> tuple[str, str] | None:
+def _escape_string_controls(text: str) -> str:
     """
-    Find the first JSON value in `text`, string-aware.
+    Escape illegal raw control characters (`\\n`, `\\r`, `\\t`, `< 0x20`) ONLY
+    inside JSON string literals, preserving valid outer JSON whitespace.
+    """
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+                out.append(ch)
+                continue
+            if ch == "\\":
+                escaped = True
+                out.append(ch)
+                continue
+            if ch == '"':
+                in_string = False
+                out.append(ch)
+                continue
+            if ch == "\n":
+                out.append("\\n")
+                continue
+            if ch == "\r":
+                out.append("\\r")
+                continue
+            if ch == "\t":
+                out.append("\\t")
+                continue
+            if ord(ch) < 0x20:
+                out.append(" ")
+                continue
+            out.append(ch)
+        else:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+    return "".join(out)
 
-    Returns (body, closers). `closers` is "" when the value is complete, or
-    the characters that would close a value the model was cut off mid-way
-    through. Returns None when there is no plausible JSON at all.
+
+def _scan_json_from(text: str, start_from: int = 0) -> tuple[str, str, int] | None:
+    """
+    Find a JSON value in `text` starting at or after `start_from`, string-aware.
+    Returns `(body, closers, start_index)` or `None`.
     """
     start = -1
-    for index, char in enumerate(text):
-        if char in "{[":
+    for index in range(start_from, len(text)):
+        if text[index] in "{[":
             start = index
             break
     if start < 0:
@@ -726,17 +772,21 @@ def _scan_json(text: str) -> tuple[str, str] | None:
             stack.append("}" if char == "{" else "]")
         elif char in "}]":
             if not stack or stack.pop() != char:
-                # Structurally broken rather than merely unfinished.
                 end = index
                 break
             if not stack:
-                return text[start:index + 1], ""
+                return text[start:index + 1], "", start
 
     body = text[start:end]
     if escaped and body.endswith("\\"):
-        body = body[:-1]          # a dangling escape would break the string
+        body = body[:-1]
     closers = ('"' if in_string else "") + "".join(reversed(stack))
-    return body, closers
+    return body, closers, start
+
+
+def _scan_json(text: str) -> tuple[str, str] | None:
+    found = _scan_json_from(text, 0)
+    return (found[0], found[1]) if found else None
 
 
 def _structural_commas(text: str) -> list[int]:
@@ -814,25 +864,30 @@ def _parse_json_block_ex(text: str, repair_truncated: bool = False) -> tuple[Any
             pass
 
     for attempt in (body, raw):
-        scanned = _scan_json(attempt)
-        if not scanned:
-            continue
-        sliced, closers = scanned
-        if not closers:
-            try:
-                return json.loads(sliced), False
-            except json.JSONDecodeError:
-                # Illegal raw control characters are the usual culprit.
+        cursor = 0
+        while cursor < len(attempt):
+            scanned = _scan_json_from(attempt, cursor)
+            if not scanned:
+                break
+            sliced, closers, start_idx = scanned
+            cursor = start_idx + 1
+            if not closers:
                 try:
-                    return json.loads(_BARE_CONTROL.sub(" ", sliced)), False
+                    return json.loads(sliced), False
                 except json.JSONDecodeError:
+                    # Illegal raw control characters (newlines/tabs in HTML strings)
+                    # are the usual culprit.
+                    sanitized = _escape_string_controls(_BARE_CONTROL.sub(" ", sliced))
+                    try:
+                        return json.loads(sanitized), False
+                    except json.JSONDecodeError:
+                        continue
+            if repair_truncated:
+                sanitized = _escape_string_controls(_BARE_CONTROL.sub(" ", sliced))
+                try:
+                    return _close_truncated_json(sanitized, closers), True
+                except ValueError:
                     continue
-        if repair_truncated:
-            try:
-                return _close_truncated_json(
-                    _BARE_CONTROL.sub(" ", sliced), closers), True
-            except ValueError:
-                continue
 
     raise ValueError(
         f"no JSON object found in {len(raw)} chars: {raw[:160]!r}"
@@ -1211,6 +1266,11 @@ def _gate_illustration(message: str, quality: str) -> dict[str, Any]:
         raise GeminiError(str(exc)) from exc
 
     _account(model, response)
+    finish = _finish_reason(response)
+    feedback = getattr(response, "prompt_feedback", None)
+    blocked = getattr(feedback, "block_reason", None) if feedback else None
+    if finish in {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"} or blocked:
+        return {"kind": "refusal", "message": "I can't draw that."}
     text = _extract_text(response)
     try:
         raw = _parse_json_block(text)
@@ -1824,9 +1884,11 @@ def _verify_worksheet(client, image_part, prompt_part, system_prompt,
         )
         logger.info("Worksheet verifier flagged %d problem(s)", len(wrong))
 
+        wrong_labels = {str(w.get("label")).strip() for w in wrong}
+        full_draft = json.dumps({"problems": problems})
         retry = contents + [
             types.Content(role="model",
-                          parts=[types.Part.from_text(text=summary)]),
+                          parts=[types.Part.from_text(text=full_draft)]),
             types.Content(role="user", parts=[types.Part.from_text(
                 text=WORKSHEET_CORRECTOR_NOTE.format(reasons=reasons))]),
         ]
@@ -1836,18 +1898,33 @@ def _verify_worksheet(client, image_part, prompt_part, system_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 temperature=0.0,
-                max_output_tokens=8000,
+                max_output_tokens=16_000,
                 response_mime_type="application/json",
+                thinking_config=types.ThinkingConfig(thinking_budget=2048),
             ),
         )
         _account(settings.GEMINI_MODEL, response)
         corrected = _clean_problems(_parse_json_block(_extract_text(response)))
         if corrected:
-            telemetry.record(telemetry.VERIFY_CORRECTED)
-            return corrected
+            by_label = {str(item["label"]).strip(): item for item in corrected}
+            merged: list[dict[str, Any]] = []
+            applied = False
+            for orig in problems:
+                lbl = str(orig["label"]).strip()
+                if lbl in wrong_labels and lbl in by_label:
+                    repl = dict(by_label[lbl])
+                    if repl.get("box") is None and orig.get("box") is not None:
+                        repl["box"] = orig["box"]
+                    merged.append(repl)
+                    applied = True
+                else:
+                    merged.append(orig)
+            if applied:
+                telemetry.record(telemetry.VERIFY_CORRECTED)
+                return merged
         return problems
     except Exception as exc:  # noqa: BLE001 — never lose a solved page
-        telemetry.record(telemetry.VERIFY_FAILED_OPEN, str(exc))
+        telemetry.record(telemetry.VERIFY_FAILED_OPEN, type(exc).__name__)
         logger.exception("Worksheet verification failed; returning draft")
         return problems
 
@@ -2049,7 +2126,7 @@ def stream_math_reply(
         last_chunk = None
         for chunk in stream:
             last_chunk = chunk
-            piece = getattr(chunk, "text", None) or ""
+            piece = _extract_text(chunk)
             if not piece:
                 continue
             draft += piece
@@ -2199,11 +2276,12 @@ _INTERACTIVE_CAPABILITIES = {
     "companion", "mathematician", "illustrator", "language", "debate", "interactive",
 }
 _INTERACTIVE_FORBIDDEN_MARKUP = re.compile(
-    r"<\s*/?\s*(?:html|head|body|object|embed|base|meta)\b|<!doctype",
+    r"<\s*/?\s*(?:html|head|body|object|embed|base|meta|iframe|frame|frameset|applet|portal)\b|<!doctype",
     re.IGNORECASE,
 )
 _INTERACTIVE_NATIVE_BRIDGE = re.compile(
-    r"(?:window\s*\.\s*)?webkit\s*\.\s*messageHandlers",
+    r"(?:(?:window|globalThis|self)\s*(?:\?\.|\.)\s*)?webkit\s*(?:\?\.|\.)\s*messageHandlers"
+    r"|\[\s*['\"]messageHandlers['\"]\s*\]",
     re.IGNORECASE,
 )
 _INTERACTIVE_FORBIDDEN_SCHEME = re.compile(
@@ -2211,6 +2289,7 @@ _INTERACTIVE_FORBIDDEN_SCHEME = re.compile(
     # "JavaScript: ready" or "Penpal: permission denied".
     r"(?:file|penpal)\s*://"
     r"|javascript\s*:(?!\s)"
+    r"|(?:href|src|action|formaction|poster)\s*=\s*['\"]?\s*javascript\s*:"
     r"|data\s*:\s*text/html",
     re.IGNORECASE,
 )
@@ -2218,6 +2297,16 @@ _INTERACTIVE_URL = re.compile(
     r"\b(?:https?|wss?)://[^\s\"'<>`]+",
     re.IGNORECASE,
 )
+_INTERACTIVE_PROTO_RELATIVE = re.compile(
+    r"(?:src|href|action)\s*=\s*['\"]//([^\s/\"'<>`]+)",
+    re.IGNORECASE,
+)
+_SAFE_XML_NAMESPACES = {
+    "http://www.w3.org/2000/svg",
+    "http://www.w3.org/1999/xlink",
+    "http://www.w3.org/1998/math/mathml",
+    "http://www.w3.org/1999/xhtml",
+}
 _INTERACTIVE_ALLOWED_CAPABILITIES = {
     "camera", "microphone", "location",
     "clipboard.read", "clipboard.write",
@@ -2288,11 +2377,21 @@ def _clean_interactive_manifest(raw: Any, source: str) -> dict[str, Any]:
 
     # A missing declaration never becomes a silent network grant. Discover
     # literal public URLs and put their hosts in the consent manifest.
-    for match in _INTERACTIVE_URL.findall(html_lib.unescape(source)):
-        parsed = urlparse(match.rstrip(").,;"))
+    unescaped_source = html_lib.unescape(source)
+    for match in _INTERACTIVE_URL.findall(unescaped_source):
+        cleaned_url = match.rstrip(").,;")
+        if cleaned_url.lower() in _SAFE_XML_NAMESPACES:
+            continue
+        parsed = urlparse(cleaned_url)
         if parsed.scheme in {"http", "ws"}:
             raise GeminiError("Interactive output used insecure HTTP.")
-        host = _public_runtime_host(match)
+        host = _public_runtime_host(cleaned_url)
+        if not host:
+            raise GeminiError("Interactive output referenced a local or private host.")
+        domains.setdefault(host, "Access an external resource used by this block.")
+
+    for proto_host in _INTERACTIVE_PROTO_RELATIVE.findall(unescaped_source):
+        host = _public_runtime_host(f"https://{proto_host}")
         if not host:
             raise GeminiError("Interactive output referenced a local or private host.")
         domains.setdefault(host, "Access an external resource used by this block.")
@@ -2402,16 +2501,26 @@ def _seal_fragment(source: str) -> str:
     but an unterminated <script> would dump raw source onto the page. Closing
     it costs nothing and turns garbage into a partial, readable block.
     """
-    # Drop a tag the cut landed inside ("...<div class=") — a half-written
-    # tag swallows whatever follows it.
-    last_open = source.rfind("<")
-    if last_open > source.rfind(">"):
-        source = source[:last_open]
+    unclosed_raw_tag = False
+    for tag in ("script", "style"):
+        opens = [m.start() for m in re.finditer(rf"<{tag}\b[^>]*>", source, re.I)]
+        closes = [m.start() for m in re.finditer(rf"</{tag}\s*>", source, re.I)]
+        if opens and (not closes or opens[-1] > closes[-1]):
+            unclosed_raw_tag = True
+
+    # Drop a half-written HTML tag ("...<div class=") ONLY when we are not
+    # inside an unclosed <script> or <style>, where `<` is a JS/CSS operator
+    # (e.g. `for (let i = 0; i < 10; i++)`).
+    if not unclosed_raw_tag:
+        last_open = source.rfind("<")
+        if last_open > source.rfind(">"):
+            source = source[:last_open]
+
     for tag in ("script", "style"):
         opened = len(re.findall(rf"<{tag}\b[^>]*>", source, re.I))
         closed = len(re.findall(rf"</{tag}\s*>", source, re.I))
         if opened > closed:
-            source += f"</{tag}>" * (opened - closed)
+            source = source.rstrip() + ("\n" + f"</{tag}>") * (opened - closed)
     return source.rstrip()
 
 
@@ -2638,7 +2747,9 @@ def repair_interactive_block(
     if not safe_diagnostics:
         raise GeminiError("No runtime diagnostics were supplied.")
 
-    safe_manifest = _clean_interactive_manifest(manifest, html)
+    # Clean declared manifest only; do not reject broken URLs inside `html`
+    # before Gemini gets a chance to repair them.
+    safe_manifest = _clean_interactive_manifest(manifest, "")
     payload = json.dumps({
         "title": str(title or "Interactive Block")[:80],
         "manifest": safe_manifest,
@@ -3040,6 +3151,46 @@ def _section_box(span: str, page_width: float) -> tuple[int, int]:
 _ARRANGER_MAX_SECTION_HEIGHT = 560
 
 
+def _generate_structured_block_text(prompt: str, block: str, language: str = "") -> str:
+    """
+    Generate structured multi-line text for Arranger `table` or `checklist`
+    blocks without collapsing row/item newlines (which `generate_reply` does
+    for prose handwriting).
+    """
+    client = _client()
+    lang_hint = f" Write in {SUPPORTED_LANGUAGES.get(language, language)}." if language else ""
+    if block == "table":
+        sys_instruction = (
+            "Return ONLY a concise pipe-delimited table, one row per line, "
+            "header row first (for example: Term | Meaning | Example). "
+            "No markdown code fences, no intro or outro prose." + lang_hint
+        )
+    else:
+        sys_instruction = (
+            "Return ONLY a concise checklist, one short actionable item per line. "
+            "No numbering, no markdown code fences, no intro or outro prose." + lang_hint
+        )
+    try:
+        response = client.models.generate_content(
+            model=settings.GEMINI_MODEL,
+            contents=_build_contents(None, prompt[:4000]),
+            config=types.GenerateContentConfig(
+                system_instruction=sys_instruction,
+                temperature=0.35,
+                top_p=0.9,
+                max_output_tokens=2048,
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Structured arranger %s generation failed", block)
+        raise GeminiError(str(exc)) from exc
+    _account(settings.GEMINI_MODEL, response)
+    cleaned = _clean_reply(_extract_text(response), keep_newlines=True)
+    if not cleaned:
+        raise GeminiError("Gemini returned an empty block.")
+    return cleaned
+
+
 def _render_section(
     section: dict[str, Any],
     language: str,
@@ -3107,22 +3258,25 @@ def _render_section(
             result["caption"] = built["reply"]
             result["preferred_height"] = built["preferred_height"]
             result["manifest"] = built["manifest"]
+        elif section["block"] in {"table", "checklist"}:
+            result["text"] = _generate_structured_block_text(
+                prompt, block=section["block"], language=language
+            )
         elif capability == "language":
-            turn = language_turn(prompt, language or "en-US")
+            safe_lang = language if language in SUPPORTED_LANGUAGES else "en-US"
+            turn = language_turn(prompt, safe_lang)
             result["text"] = str(turn.get("reply") or "")
         elif capability == "debate":
             turn = debate_turn(prompt)
             # The counterpoint and its follow-up question are one panel on the
             # page, so they are joined rather than split across two sections.
+            counter = str(turn.get("counterargument") or "").strip()
+            if counter and not counter.lower().startswith("another view"):
+                counter = f"Another view:\n{counter}"
             question = str(turn.get("question") or "").strip()
             result["text"] = "\n".join(
-                part for part in
-                (str(turn.get("counterargument") or "").strip(), question)
-                if part
+                part for part in (counter, question) if part
             )
-        elif section["block"] in {"table", "checklist"}:
-            result["text"] = generate_reply(
-                prompt, capability="companion", math_detail=math_detail)
         else:
             result["text"] = generate_reply(
                 prompt,
@@ -3151,14 +3305,9 @@ def arrange_page(
 ) -> dict[str, Any]:
     """
     PEN-40 — plan a page, then build every section at once.
-
-    Sections are independent by construction: the planner writes each prompt
-    to stand alone, so there is no dependency chain to walk and the whole
-    page can be built in one parallel wave. Wall-clock cost is therefore the
-    SLOWEST section, not their sum — which is what makes a six-part page
-    feel like one request instead of six.
     """
     from concurrent.futures import ThreadPoolExecutor
+    import contextvars
     import sys
 
     plan = plan_page(message, history=history)
@@ -3175,12 +3324,19 @@ def arrange_page(
     else:
         try:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                rendered = list(pool.map(
-                    lambda section: _render_section(
-                        section, language, math_detail, illustration_quality,
-                        page_width),
-                    sections,
-                ))
+                futures = [
+                    pool.submit(
+                        contextvars.copy_context().run,
+                        _render_section,
+                        section,
+                        language,
+                        math_detail,
+                        illustration_quality,
+                        page_width,
+                    )
+                    for section in sections
+                ]
+                rendered = [fut.result() for fut in futures]
         except RuntimeError:
             rendered = [
                 _render_section(

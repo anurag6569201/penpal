@@ -68,6 +68,7 @@ struct PenpalControlBar: View {
     var onVisionPhoto: () -> Void
     var onClose: () -> Void
 
+    @ObservedObject private var tour = TourCoordinator.shared
     @State private var showCustomMoodEditor = false
     @State private var customMoodDraft = ""
 
@@ -124,8 +125,23 @@ struct PenpalControlBar: View {
             }
             ViewThatFits(in: .horizontal) {
                 dockControls
-                ScrollView(.horizontal, showsIndicators: false) { dockControls }
+                ScrollViewReader { scrollProxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        dockControls
+                    }
+                    .onChange(of: tour.currentIndex) { _, _ in
+                        guard tour.isActive, let anchor = tour.currentStep.anchor else { return }
+                        withAnimation(Pen.spring) {
+                            scrollProxy.scrollTo(anchor, anchor: .center)
+                        }
+                    }
+                    .onAppear {
+                        guard tour.isActive, let anchor = tour.currentStep.anchor else { return }
+                        scrollProxy.scrollTo(anchor, anchor: .center)
+                    }
+                }
             }
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .padding(.horizontal, 8)
             .frame(height: 48)
             .background(Pen.paperRaised, in: Capsule())
@@ -153,6 +169,7 @@ struct PenpalControlBar: View {
     private var dockControls: some View {
         HStack(spacing: 6) {
             capabilityMenu
+                .id(TourAnchorID.capability)
                 .tourAnchor(.capability)
 
             if hasSecondaryControls {
@@ -168,6 +185,8 @@ struct PenpalControlBar: View {
                         moodMenu
                     }
                 }
+                .disabled(activityPhase != nil)
+                .id(TourAnchorID.secondary)
                 .tourAnchor(.secondary)
             }
 
@@ -187,6 +206,7 @@ struct PenpalControlBar: View {
             .disabled(activityPhase != nil)
             .accessibilityLabel(isMathematician ? "Solve with Penpal" : "Ask Penpal")
             .accessibilityHint("Sends the new handwriting. You can also draw a box around a question.")
+            .id(TourAnchorID.ask)
             .tourAnchor(.ask)
 
             if isMathematician {
@@ -221,6 +241,8 @@ struct PenpalControlBar: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(Pen.inkPrimary)
+            .disabled(activityPhase != nil)
+            .id(TourAnchorID.camera)
             .tourAnchor(.camera)
             .accessibilityLabel(
                 settings.capability == "illustrator"
@@ -272,6 +294,7 @@ struct PenpalControlBar: View {
                         .background(Pen.inkAccent, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .accessibilityLabel("Stop listening and send")
             }
         }
@@ -301,6 +324,7 @@ struct PenpalControlBar: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(activityPhase != nil)
         .accessibilityLabel("Penpal capability, \(selectedCapability.title)")
     }
 

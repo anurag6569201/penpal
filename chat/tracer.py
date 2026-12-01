@@ -19,10 +19,13 @@ import math
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 
 _OUTLINE_FRACTION = 0.45         # a stroke is "outline" if its bbox diagonal is
                                  # >= this fraction of the biggest one
+_MAX_IMAGE_SIDE = 8192
+_MAX_IMAGE_PIXELS = 25_000_000   # bounds raw decode memory inside 128 MB Workers
+_MAX_SKELETON_ITERS = 64         # caps CPU on thick filled regions
 
 
 @dataclass(frozen=True)
@@ -86,22 +89,14 @@ _DEFAULT_REFUSAL = "I couldn't find clean lines to trace in that image."
 # 1. Pure Pillow + NumPy image primitives (replaces OpenCV + scikit-image)
 # --------------------------------------------------------------------------
 def _gaussian_blur(gray_float: np.ndarray, sigma: float) -> np.ndarray:
-    """Separable 1D Gaussian blur in NumPy matching cv2.GaussianBlur(g, (0, 0), sigma)."""
-    if sigma <= 0:
-        return gray_float
-    radius = max(1, int(round(sigma * 3.0)))
-    x = np.arange(-radius, radius + 1, dtype=np.float32)
-    kernel = np.exp(-(x * x) / (2.0 * sigma * sigma))
-    kernel /= kernel.sum()
-    padded_h = np.pad(gray_float, ((0, 0), (radius, radius)), mode="reflect")
-    horiz = np.apply_along_axis(
-        lambda row: np.convolve(row, kernel, mode="valid"), 1, padded_h
+    """C-accelerated Pillow Gaussian blur (replaces slow Python row/col lambdas)."""
+    if sigma <= 0 or gray_float.size == 0:
+        return gray_float.astype(np.float32)
+    u8 = np.clip(gray_float * 255.0, 0.0, 255.0).astype(np.uint8)
+    blurred = Image.fromarray(u8, mode="L").filter(
+        ImageFilter.GaussianBlur(radius=float(sigma))
     )
-    padded_v = np.pad(horiz, ((radius, radius), (0, 0)), mode="reflect")
-    vert = np.apply_along_axis(
-        lambda col: np.convolve(col, kernel, mode="valid"), 0, padded_v
-    )
-    return vert.astype(np.float32)
+    return np.asarray(blurred, dtype=np.float32) / 255.0
 
 
 def _xdog(gray: np.ndarray, sigma=0.8, k=4.5, tau=0.98, phi=10.0) -> np.ndarray:
@@ -157,12 +152,9 @@ def _otsu_binary_inv(gray: np.ndarray) -> np.ndarray:
 def _morph_close_ellipse_3x3(mask: np.ndarray) -> np.ndarray:
     """
     Matches `cv2.morphologyEx(bw, cv2.MORPH_CLOSE, getStructuringElement(MORPH_ELLIPSE, (3, 3)))`.
-    Note that OpenCV's 3x3 MORPH_ELLIPSE structuring element is a 3x3 cross
-    (center + 4 cardinal neighbors), or 3x3 box for diagonal gap bridging.
     """
     if mask.size == 0 or not mask.any():
         return mask.astype(bool)
-    # 3x3 cross structuring element (matches cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
     p = np.pad(mask.astype(bool), 1, mode="constant", constant_values=False)
     dilated = (
         p[1:-1, 1:-1]
@@ -186,13 +178,14 @@ def _morph_close_ellipse_3x3(mask: np.ndarray) -> np.ndarray:
 def _skeletonize(mask: np.ndarray) -> np.ndarray:
     """
     Vectorized Zhang–Suen 1-pixel medial-axis thinning in pure NumPy.
-    Replaces `skimage.morphology.skeletonize` with zero C++/SciPy dependencies.
+    Bounded to `_MAX_SKELETON_ITERS` so large filled blobs cannot exhaust
+    Cloudflare Worker CPU limits.
     """
     skel = np.pad(mask.astype(bool), 1, mode="constant", constant_values=False)
     if not skel.any():
         return mask.astype(bool)
 
-    while True:
+    for _ in range(_MAX_SKELETON_ITERS):
         changed = False
         for step in (0, 1):
             p2 = skel[:-2, 1:-1]
@@ -244,9 +237,11 @@ def _skeletonize(mask: np.ndarray) -> np.ndarray:
 def _line_mask(img_gray: np.ndarray, mode: str = "auto") -> np.ndarray:
     """Return a boolean mask: True where ink lines are."""
     gray = img_gray if img_gray.ndim == 2 else img_gray.mean(axis=2).astype(np.uint8)
-    if mode == "auto":
+    dark_frac = float((gray < 128).mean()) if gray.size else 0.0
+    if mode == "auto" or (mode == "lineart" and dark_frac > 0.40):
         # Line art is mostly white with thin dark strokes -> few dark pixels.
-        dark_frac = float((gray < 128).mean())
+        # Also promote heavy filled images to XDoG edge extraction so a solid
+        # dark image isn't treated as one giant blob.
         mode = "lineart" if dark_frac < 0.25 else "photo"
     if mode == "photo":
         gray = _xdog(gray)
@@ -357,6 +352,21 @@ def _stroke_len(poly: list) -> float:
                for i in range(len(poly) - 1))
 
 
+def _to_grayscale_on_white(pil_img: Image.Image) -> Image.Image:
+    """
+    Convert `pil_img` to 8-bit grayscale (`L`), compositing any alpha channel
+    onto opaque white first so transparent-background black ink PNGs don't turn
+    into a solid black canvas.
+    """
+    if pil_img.mode in ("RGBA", "LA") or (
+        pil_img.mode == "P" and "transparency" in pil_img.info
+    ):
+        rgba = pil_img.convert("RGBA")
+        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(white, rgba).convert("L")
+    return pil_img.convert("L")
+
+
 # --------------------------------------------------------------------------
 # driver
 # --------------------------------------------------------------------------
@@ -375,13 +385,21 @@ def trace(image_bytes: bytes, label: str = "illustration",
         return {"kind": "refusal", "message": "That image could not be read."}
 
     try:
-        with Image.open(io.BytesIO(image_bytes)) as pil_img:
-            gray_pil = pil_img.convert("L")
-            w, h = gray_pil.size
-            if w <= 0 or h <= 0:
-                return {"kind": "refusal", "message": "That image could not be read."}
+        with Image.open(io.BytesIO(image_bytes)) as raw_img:
+            raw_w, raw_h = raw_img.size
+            if (
+                raw_w <= 0
+                or raw_h <= 0
+                or raw_w > _MAX_IMAGE_SIDE
+                or raw_h > _MAX_IMAGE_SIDE
+                or (raw_w * raw_h) > _MAX_IMAGE_PIXELS
+            ):
+                return {"kind": "refusal", "message": "That image is too large or could not be read."}
+            oriented = ImageOps.exif_transpose(raw_img)
+            w, h = oriented.size
             source_aspect_ratio = w / max(1, h)
             scale = min(1.0, profile.work_max_side / max(h, w))
+            gray_pil = _to_grayscale_on_white(oriented)
             if scale < 1.0:
                 new_w = max(1, int(w * scale))
                 new_h = max(1, int(h * scale))

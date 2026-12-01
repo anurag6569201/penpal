@@ -34,7 +34,7 @@ jobs:
       - name: Sync worker runtime modules
         run: python3 scripts/sync_worker_src.py
 
-      - name: Run 302 unit & Worker router tests
+      - name: Run unit & Worker router tests
         env:
           PENPAL_DEV: "1"
         run: uv run python manage.py test chat
@@ -58,18 +58,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Sync worker runtime modules
-        run: python3 scripts/sync_worker_src.py
-
       - name: Deploy with pywrangler
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GEMINI_API_KEY_SECRET: ${{ secrets.GEMINI_API_KEY }}
+          PENPAL_TOKENS_SECRET: ${{ secrets.PENPAL_TOKENS }}
         run: |
           uv run pywrangler deploy
-          if [ -n "${{ secrets.GEMINI_API_KEY }}" ]; then
-            printf "%s" "${{ secrets.GEMINI_API_KEY }}" | npx wrangler secret put GEMINI_API_KEY
+          if [ -n "$GEMINI_API_KEY_SECRET" ]; then
+            printf "%s" "$GEMINI_API_KEY_SECRET" | npx wrangler secret put GEMINI_API_KEY
           fi
-          if [ -n "${{ secrets.PENPAL_TOKENS }}" ]; then
-            printf "%s" "${{ secrets.PENPAL_TOKENS }}" | npx wrangler secret put PENPAL_TOKENS
+          if [ -n "$PENPAL_TOKENS_SECRET" ]; then
+            printf "%s" "$PENPAL_TOKENS_SECRET" | npx wrangler secret put PENPAL_TOKENS
           fi

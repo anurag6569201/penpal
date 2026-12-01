@@ -4,29 +4,8 @@
 //
 //  PEN-23 — speak a problem, see it written in your own hand.
 //
-//  This is an accessibility feature first and a magic trick second. Penpal
-//  currently requires fine motor control and a stylus: someone with a tremor,
-//  an injury, or no Pencil to hand simply cannot use the core of the product.
-//  Dictation gives them the same page.
-//
-//  The magic-trick half is real too — hearing yourself say "three x squared
-//  plus five" and watching it appear in your own handwriting is the clearest
-//  possible demonstration of what this app is.
-//
-//  Two design decisions:
-//
-//  * **Spoken maths is transcribed to symbols.** Speech recognition returns
-//    "three x squared plus five equals seventeen". Writing that as words on
-//    ruled paper would be useless — the whole point is that it becomes
-//    `3x^2 + 5 = 17` and can then be solved like anything else.
-//  * **On-device recognition where available.** A page of homework is
-//    personal; requiring it to be sent to a speech server to be written down
-//    is a poor trade. Falls back to server recognition only if the device
-//    can't do it, and says so.
-//
 
 import AVFoundation
-// @Published / ObservableObject — the banner shows the live transcript.
 import Combine
 import Foundation
 import Speech
@@ -45,11 +24,23 @@ final class VoiceInput: NSObject, ObservableObject {
     private var task: SFSpeechRecognitionTask?
     private let engine = AVAudioEngine()
     private var tapInstalled = false
+    private var isStarting = false
+    private var sessionToken = UUID()
     private var finishHandler: ((String) -> Void)?
     private var delivered = false
     private var shouldConvertMath = true
 
     var isAvailable: Bool { recognizer?.isAvailable ?? false }
+
+    /// Creates a `nonisolated` tap callback so CoreAudio's realtime I/O render
+    /// thread never triggers a Swift 6 `@MainActor` runtime isolation trap.
+    nonisolated private static func makeTapBlock(
+        request: SFSpeechAudioBufferRecognitionRequest
+    ) -> AVAudioNodeTapBlock {
+        { buffer, _ in
+            request.append(buffer)
+        }
+    }
 
     /// Asks for permission, then starts. `onFinish` receives the final text
     /// (converted to written maths when `convertMath` is true). Pass a BCP-47
@@ -57,7 +48,10 @@ final class VoiceInput: NSObject, ObservableObject {
     func start(locale localeIdentifier: String? = nil,
                convertMath: Bool = true,
                onFinish: @escaping (String) -> Void) {
-        guard !isListening else { return }
+        guard !isListening, !isStarting else { return }
+        isStarting = true
+        let token = UUID()
+        sessionToken = token
         errorMessage = nil
         transcript = ""
         delivered = false
@@ -72,58 +66,76 @@ final class VoiceInput: NSObject, ObservableObject {
 
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.sessionToken == token, self.isStarting else { return }
                 guard status == .authorized else {
+                    self.isStarting = false
                     self.errorMessage = "Penpal needs permission to use speech recognition — you can turn it on in Settings."
                     return
                 }
                 AVAudioApplication.requestRecordPermission { granted in
                     Task { @MainActor in
+                        guard self.sessionToken == token, self.isStarting else { return }
                         guard granted else {
+                            self.isStarting = false
                             self.errorMessage = "Penpal needs microphone access to hear you."
                             return
                         }
-                        self.beginSession()
+                        self.beginSession(token: token)
                     }
                 }
             }
         }
     }
 
-    private func beginSession() {
+    private func beginSession(token: UUID) {
+        defer { isStarting = false }
+        guard sessionToken == token else { return }
         guard let recognizer, recognizer.isAvailable else {
             errorMessage = "Speech recognition isn't available right now."
             return
         }
 
+        cleanUp()
+        engine.reset()
+
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.record, mode: .measurement,
-                                    options: .duckOthers)
+            try session.setCategory(
+                .playAndRecord,
+                mode: .measurement,
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .duckOthers]
+            )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
             errorMessage = "I couldn't start listening just now."
             return
         }
 
+        let input = engine.inputNode
+        let hwFormat = input.inputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            errorMessage = "No active microphone was found."
+            cleanUp()
+            return
+        }
+
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        // Keep the audio on the device when the hardware allows it: a page of
-        // homework shouldn't need a server round trip to be written down.
         if recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
         self.request = request
 
-        let input = engine.inputNode
         if tapInstalled {
             input.removeTap(onBus: 0)
             tapInstalled = false
         }
-        input.installTap(onBus: 0, bufferSize: 1024,
-                         format: input.outputFormat(forBus: 0)) { buffer, _ in
-            request.append(buffer)
-        }
+        input.installTap(
+            onBus: 0,
+            bufferSize: 1024,
+            format: nil,
+            block: Self.makeTapBlock(request: request)
+        )
         tapInstalled = true
         engine.prepare()
         do {
@@ -136,17 +148,18 @@ final class VoiceInput: NSObject, ObservableObject {
 
         isListening = true
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            let text = result?.bestTranscription.formattedString
+            let isFinal = result?.isFinal ?? false
+            let hasError = error != nil
             Task { @MainActor in
-                guard let self else { return }
-                if let result {
-                    self.transcript = result.bestTranscription.formattedString
-                    if result.isFinal {
+                guard let self, self.sessionToken == token else { return }
+                if let text {
+                    self.transcript = text
+                    if isFinal {
                         self.deliverAndStop()
                     }
                 }
-                if error != nil, self.isListening {
-                    // Ending the session normally surfaces as an error too, so
-                    // deliver whatever was heard rather than discarding it.
+                if hasError, self.isListening {
                     self.deliverAndStop()
                 }
             }
@@ -154,7 +167,12 @@ final class VoiceInput: NSObject, ObservableObject {
     }
 
     func stop(commit: Bool = true) {
-        guard isListening else { return }
+        sessionToken = UUID()
+        isStarting = false
+        guard isListening else {
+            cleanUp()
+            return
+        }
         if commit {
             deliverTranscriptIfNeeded()
         }
@@ -197,10 +215,6 @@ final class VoiceInput: NSObject, ObservableObject {
 }
 
 /// Turns spoken maths into written maths.
-///
-/// Speech recognition gives words: "three x squared plus five equals
-/// seventeen". On ruled paper that is useless — it needs to become
-/// `3x^2 + 5 = 17` so it can be written, and then solved, like anything else.
 enum SpokenMath {
 
     private static let numbers: [(String, String)] = [
@@ -215,13 +229,10 @@ enum SpokenMath {
         ("ninety", "90"), ("hundred", "100"),
     ]
 
-    /// Operators that attach to the PRECEDING token with no space:
-    /// "x squared" is `x^2`, not `x ^2`.
     private static let suffixOperators: [(String, String)] = [
         ("squared", "^2"), ("cubed", "^3"),
     ]
 
-    /// Longest-first so "square root" is matched before "square".
     private static let operators: [(String, String)] = [
         ("square root of", "√"), ("square root", "√"), ("cube root of", "∛"),
         ("to the power of", "^"), ("raised to the power", "^"),
@@ -244,24 +255,18 @@ enum SpokenMath {
         for (word, symbol) in operators {
             text = text.replacingOccurrences(of: " \(word) ", with: " \(symbol) ")
         }
-        // Suffixes attach directly to what precedes them.
         for (word, symbol) in suffixOperators {
             text = text.replacingOccurrences(of: " \(word) ", with: "\(symbol) ")
         }
-        // Compound numbers BEFORE single words, or "one hundred" becomes
-        // "1 100" and "twenty five" becomes "20 5" — confidently wrong
-        // numbers are the worst possible output for a maths app.
         text = collapseCompoundNumbers(text)
         for (word, digit) in numbers {
             text = text.replacingOccurrences(of: " \(word) ", with: " \(digit) ")
         }
 
-        // "3 x" → "3x": spoken maths has spaces a written equation doesn't.
         text = text.replacingOccurrences(
             of: #"(\d)\s+([a-z])(?![a-z])"#, with: "$1$2",
             options: .regularExpression)
-        // Tighten around symbols that never take spaces.
-        for symbol in ["^", "√", "(", ")"] {
+        for symbol in ["^", "√", "∛", "(", ")"] {
             text = text.replacingOccurrences(of: " \(symbol) ", with: symbol)
         }
         return text.split(separator: " ").joined(separator: " ")
@@ -277,16 +282,12 @@ enum SpokenMath {
         "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
     ]
 
-    /// Joins "one hundred" → 100 and "twenty five" → 25 before single words
-    /// are substituted. Handles only the forms people actually speak in a
-    /// maths problem; anything unrecognised is left alone rather than guessed.
     private static func collapseCompoundNumbers(_ input: String) -> String {
         var words = input.split(separator: " ").map(String.init)
         var result: [String] = []
         var index = 0
         while index < words.count {
             let word = words[index]
-            // "<unit> hundred [<and>] [<rest>]"
             if let unit = units[word], index + 1 < words.count,
                words[index + 1] == "hundred" {
                 var total = unit * 100
@@ -305,7 +306,6 @@ enum SpokenMath {
                 index += consumed
                 continue
             }
-            // "<tens> <unit>"
             if let ten = tens[word], index + 1 < words.count,
                let unit = units[words[index + 1]] {
                 result.append(String(ten + unit))

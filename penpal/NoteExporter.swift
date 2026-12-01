@@ -221,6 +221,8 @@ nonisolated enum NoteExporter {
     }
 
     /// A vector PDF of the note. Nil when there is no ink or typed text to export.
+    /// Tall infinite-workspace notes are paginated into readable slices so
+    /// CoreGraphics never allocates a giant full-height raster bitmap at once.
     static func pdf(for drawing: PKDrawing,
                     typedTexts: [TypedNoteText] = [],
                     replyInks: [ReplyInk] = [],
@@ -230,22 +232,31 @@ nonisolated enum NoteExporter {
             return nil
         }
 
+        let maxSliceHeight: CGFloat = 1_400
+        let firstPageHeight = min(rect.height, maxSliceHeight)
+
         let format = UIGraphicsPDFRendererFormat()
         format.documentInfo = [
             kCGPDFContextTitle as String: title.isEmpty ? "Penpal note" : title,
             kCGPDFContextCreator as String: "Penpal",
         ]
         let renderer = UIGraphicsPDFRenderer(
-            bounds: CGRect(origin: .zero, size: rect.size), format: format)
+            bounds: CGRect(origin: .zero, size: CGSize(width: rect.width, height: firstPageHeight)),
+            format: format
+        )
 
         let url = exportURL(title: title, fileExtension: "pdf")
         do {
             try renderer.writePDF(to: url) { context in
-                context.beginPage()
-                // 2× keeps the rasterised ink sharp when the PDF is zoomed or
-                // printed; the page geometry itself stays vector.
-                draw(drawing, typedTexts: typedTexts, replyInks: replyInks,
-                     in: rect, paperStyle: paperStyle, scale: 2)
+                var sliceY = rect.minY
+                while sliceY < rect.maxY - 0.5 {
+                    let sliceH = min(maxSliceHeight, rect.maxY - sliceY)
+                    let sliceRect = CGRect(x: rect.minX, y: sliceY, width: rect.width, height: sliceH)
+                    context.beginPage(withBounds: CGRect(origin: .zero, size: sliceRect.size), pageInfo: [:])
+                    draw(drawing, typedTexts: typedTexts, replyInks: replyInks,
+                         in: sliceRect, paperStyle: paperStyle, scale: 2)
+                    sliceY += sliceH
+                }
             }
             return url
         } catch {
@@ -255,6 +266,7 @@ nonisolated enum NoteExporter {
     }
 
     /// A flattened PNG-backed image, for apps that won't take a PDF.
+    /// Caps pixel scale on very tall notes to prevent Jetsam memory kills.
     static func image(for drawing: PKDrawing,
                       typedTexts: [TypedNoteText] = [],
                       replyInks: [ReplyInk] = [],
@@ -262,12 +274,14 @@ nonisolated enum NoteExporter {
         guard let rect = canvasRect(for: drawing, typedTexts: typedTexts, replyInks: replyInks) else {
             return nil
         }
+        let maxDimension = max(rect.width, rect.height)
+        let safeScale = min(2.0, max(0.5, 4_096.0 / max(1.0, maxDimension)))
         let format = UIGraphicsImageRendererFormat()
-        format.scale = 2
+        format.scale = safeScale
         format.opaque = true
         return UIGraphicsImageRenderer(size: rect.size, format: format).image { _ in
             draw(drawing, typedTexts: typedTexts, replyInks: replyInks,
-                 in: rect, paperStyle: paperStyle, scale: 2)
+                 in: rect, paperStyle: paperStyle, scale: safeScale)
         }
     }
 
@@ -303,8 +317,9 @@ nonisolated enum NoteExporter {
         let base = trimmed.isEmpty ? "Penpal note" : trimmed
         let allowed = CharacterSet.alphanumerics.union(.whitespaces).union(
             CharacterSet(charactersIn: "-_"))
-        return String(base.unicodeScalars.filter { allowed.contains($0) })
+        let cleaned = String(base.unicodeScalars.filter { allowed.contains($0) })
             .prefix(60)
-            .trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Penpal note" : cleaned
     }
 }

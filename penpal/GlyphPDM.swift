@@ -199,7 +199,8 @@ final class GlyphPDM {
     /// Index-parameter linear resample (capture is distance-interpolated, so
     /// index ≈ arc length — good correspondence and it keeps time alignment).
     private static func resample(_ pts: [CGPoint], to count: Int) -> [CGPoint] {
-        guard pts.count > 1 else {
+        guard count > 0 else { return [] }
+        guard count > 1, pts.count > 1 else {
             return Array(repeating: pts.first ?? .zero, count: count)
         }
         var out: [CGPoint] = []
@@ -214,7 +215,8 @@ final class GlyphPDM {
     }
 
     private static func resampleValues(_ v: [CGFloat], to count: Int) -> [CGFloat] {
-        guard v.count > 1 else {
+        guard count > 0 else { return [] }
+        guard count > 1, v.count > 1 else {
             return Array(repeating: v.first ?? 0, count: count)
         }
         var out: [CGFloat] = []

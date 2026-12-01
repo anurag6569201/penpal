@@ -41,7 +41,10 @@ enum IllustrationPlotter {
         in frame: CGRect,
         baseWidth: CGFloat = 1.5
     ) -> [InkStroke] {
-        guard frame.width > 40, frame.height > 40 else { return [] }
+        guard !frame.isNull, !frame.isInfinite,
+              frame.minX.isFinite, frame.minY.isFinite,
+              frame.width.isFinite, frame.height.isFinite,
+              frame.width > 40, frame.height > 40 else { return [] }
 
         let candidates = planned.enumerated().compactMap { index, stroke -> Candidate? in
             let projected = stroke.points.compactMap { pair -> CGPoint? in
@@ -62,7 +65,7 @@ enum IllustrationPlotter {
         var previousEnd: CGPoint?
         var previousRole: String?
 
-        for (index, candidate) in ordered.enumerated() {
+        for candidate in ordered {
             let dense = densify(candidate.points, maximumStep: 9)
             let seed = Double(candidate.sourceIndex) * 1.618 + 0.37
             let points = humanized(dense, seed: seed)
@@ -144,11 +147,12 @@ enum IllustrationPlotter {
 
     private static func densify(_ points: [CGPoint],
                                 maximumStep: CGFloat) -> [CGPoint] {
-        guard let first = points.first else { return [] }
+        guard let first = points.first, maximumStep.isFinite, maximumStep > 0 else { return [] }
         var result = [first]
         for (a, b) in zip(points, points.dropFirst()) {
             let distance = hypot(b.x - a.x, b.y - a.y)
-            let steps = max(1, Int(ceil(distance / maximumStep)))
+            guard distance.isFinite else { continue }
+            let steps = max(1, min(4096, Int(ceil(distance / maximumStep))))
             for step in 1...steps {
                 let t = CGFloat(step) / CGFloat(steps)
                 result.append(CGPoint(

@@ -209,7 +209,9 @@ struct NotesListView: View {
         } message: {
             Text("Separate tags with commas.")
         }
-        .sheet(isPresented: $showMoveSheet) {
+        .sheet(isPresented: $showMoveSheet, onDismiss: {
+            if !selecting { selectedIDs = [] }
+        }) {
             moveSheet
                 .presentationBackground(Pen.paper)
         }
@@ -389,6 +391,7 @@ struct NotesListView: View {
                 }
 
                 Button("Select Notes", systemImage: "checkmark.circle") {
+                    selectedIDs = []
                     selecting = true
                 }
                 .disabled(!hasVisibleNotes)

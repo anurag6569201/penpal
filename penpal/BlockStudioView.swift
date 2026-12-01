@@ -32,6 +32,7 @@ struct BlockStudioView: View {
     @State private var original: String
     @State private var originalRuntime: InteractiveRuntimeMetadata?
     @State private var autosaveTask: Task<Void, Never>?
+    @State private var isReverting = false
     /// Sheet size when presented as a modal (ignored in full-screen). A normal
     /// medium card by default — the toolbar's expand button is there for when
     /// the user wants the roomy full-screen canvas.
@@ -54,7 +55,8 @@ struct BlockStudioView: View {
     }
 
     /// Persist the given content back to the block on the page.
-    private func persist(_ value: String) {
+    private func persist(_ value: String, allowWhileReverting: Bool = false) {
+        guard allowWhileReverting || !isReverting else { return }
         var updated = block
         updated.html = value
         var savedRuntime = runtime
@@ -70,6 +72,7 @@ struct BlockStudioView: View {
     /// Save-as-you-go: every edit is persisted shortly after it happens, so
     /// leaving the Studio — even without tapping Done — never loses work.
     private func scheduleAutosave(_ value: String) {
+        guard !isReverting else { return }
         autosaveTask?.cancel()
         autosaveTask = Task {
             try? await Task.sleep(nanoseconds: 400_000_000)
@@ -103,10 +106,12 @@ struct BlockStudioView: View {
             .toolbarBackground(Pen.paper, for: .navigationBar)
             .toolbarBackgroundVisibility(.visible, for: .navigationBar)
             .onChange(of: html) { _, value in scheduleAutosave(value) }
+            .onDisappear { autosaveTask?.cancel() }
             .toolbar {
                 ToolbarItem(placement: .principal) {
                     Picker("Mode", selection: $mode) {
-                        Image(systemName: "wand.and.stars").tag(Mode.design)
+                        Image(systemName: block.resolvedKind == .interactive ? "eye" : "wand.and.stars")
+                            .tag(Mode.design)
                         Image(systemName: "chevron.left.forwardslash.chevron.right").tag(Mode.source)
                         if block.resolvedKind == .interactive {
                             Image(systemName: "lock.shield").tag(Mode.runtime)
@@ -119,9 +124,10 @@ struct BlockStudioView: View {
                     // Changes are auto-saved as you go, so Cancel explicitly
                     // reverts to how the block was when the Studio opened.
                     Button("Revert") {
+                        isReverting = true
                         autosaveTask?.cancel()
                         runtime = originalRuntime
-                        persist(original)
+                        persist(original, allowWhileReverting: true)
                         dismiss()
                     }
                 }
@@ -321,7 +327,9 @@ private struct LiveBlockEditor: UIViewRepresentable {
 
         func userContentController(_ controller: WKUserContentController,
                                    didReceive message: WKScriptMessage) {
-            guard message.name == "penpalBlockChanged",
+            guard message.frameInfo.isMainFrame,
+                  parent.block.resolvedKind != .interactive,
+                  message.name == "penpalBlockChanged",
                   let body = message.body as? [String: Any],
                   let html = body["html"] as? String,
                   !html.isEmpty,
@@ -331,9 +339,69 @@ private struct LiveBlockEditor: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard parent.block.resolvedKind != .interactive else { return }
             webView.evaluateJavaScript(
                 "window.penpalSetMode && window.penpalSetMode('studio')",
                 completionHandler: nil)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url,
+                  let scheme = url.scheme?.lowercased() else {
+                decisionHandler(.cancel)
+                return
+            }
+            if scheme == "about" || scheme == "data" || scheme == "blob" {
+                decisionHandler(.allow)
+                return
+            }
+            if let allowed = parent.contentBaseURL,
+               scheme == allowed.scheme?.lowercased(),
+               url.host?.lowercased() == allowed.host?.lowercased() {
+                decisionHandler(.allow)
+                return
+            }
+            if parent.block.resolvedKind == .interactive {
+                if navigationAction.targetFrame?.isMainFrame == false,
+                   scheme == "https",
+                   let host = url.host?.lowercased() {
+                    let allowedDomains = InteractiveRuntimePolicy.normalizedDomains(
+                        persistent: parent.runtime?.allowedDomains ?? [],
+                        session: InteractiveRuntimeStorage.domains(for: parent.block.id)
+                    )
+                    if allowedDomains.contains(host) {
+                        decisionHandler(.allow)
+                        return
+                    }
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            if navigationAction.targetFrame?.isMainFrame == false,
+               (scheme == "https" || scheme == "http"),
+               let host = url.host,
+               InteractiveRuntimePolicy.normalizePublicHost(host) != nil {
+                decisionHandler(.allow)
+                return
+            }
+            if navigationAction.navigationType == .linkActivated,
+               (scheme == "https" || scheme == "http") {
+                UIApplication.shared.open(url)
+            }
+            decisionHandler(.cancel)
+        }
+    }
+
+    private final class WeakMessageProxy: NSObject, WKScriptMessageHandler {
+        weak var target: WKScriptMessageHandler?
+        init(_ target: WKScriptMessageHandler) { self.target = target }
+        func userContentController(_ userContentController: WKUserContentController,
+                                   didReceive message: WKScriptMessage) {
+            target?.userContentController(userContentController, didReceive: message)
         }
     }
 
@@ -341,14 +409,34 @@ private struct LiveBlockEditor: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
-        if block.resolvedKind == .interactive {
+        let isInteractive = block.resolvedKind == .interactive
+        if isInteractive {
             config.websiteDataStore = InteractiveRuntimeStorage.dataStore(for: block.id)
+            let domains = InteractiveRuntimePolicy.normalizedDomains(
+                persistent: runtime?.allowedDomains ?? [],
+                session: InteractiveRuntimeStorage.domains(for: block.id)
+            )
+            let capabilities = Array(Set(
+                (runtime?.allowedCapabilities ?? [])
+                + InteractiveRuntimeStorage.capabilities(for: block.id)
+            )).sorted()
+            config.userContentController.addUserScript(WKUserScript(
+                source: InteractiveRuntimeBridge.javaScript(
+                    domains: domains,
+                    capabilities: capabilities
+                ),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true))
+        } else {
+            config.userContentController.addUserScript(WKUserScript(
+                source: CodeBlockView.editingBridgeJavaScript,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true))
+            config.userContentController.add(
+                WeakMessageProxy(context.coordinator),
+                name: "penpalBlockChanged"
+            )
         }
-        config.userContentController.addUserScript(WKUserScript(
-            source: CodeBlockView.editingBridgeJavaScript,
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true))
-        config.userContentController.add(context.coordinator, name: "penpalBlockChanged")
 
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = context.coordinator

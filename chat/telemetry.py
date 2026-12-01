@@ -8,11 +8,8 @@ Every answer came back appearing verified. Nothing was verifying it.
 
 A fail-open path is the right engineering decision — a broken checker must
 never take down a reply. But a safety net nobody can observe is not a safety
-net. So every degradation records itself here, and `/api/health/` reports it.
-
-Deliberately in-process and lock-guarded rather than a metrics backend:
-Penpal's brain is a single small server, and a dependency-free counter that
-always works beats a sophisticated one that isn't wired up.
+net. So every degradation records itself here, and `/api/health/` reports
+aggregate health without exposing user content or internal exceptions publicly.
 """
 
 from __future__ import annotations
@@ -70,12 +67,15 @@ def record_usage(model: str, prompt_tokens: int, output_tokens: int,
 def record(event: str, detail: str = "") -> None:
     """Never raises. Telemetry must not be able to break a reply."""
     try:
+        if not isinstance(event, str) or not event:
+            return
+        safe_detail = str(detail or "")[:120]
         with _lock:
             _counts[event] += 1
             if event in DEGRADED or event == VERIFY_SALVAGED:
                 _recent.append({
                     "event": event,
-                    "detail": detail[:200],
+                    "detail": safe_detail,
                     "at": time.time(),
                 })
     except Exception:  # pragma: no cover
@@ -83,10 +83,12 @@ def record(event: str, detail: str = "") -> None:
 
 
 def snapshot() -> dict:
-    """Current counters plus a computed health verdict."""
+    """Current counters plus a computed health verdict (full internal view)."""
     with _lock:
         counts = dict(_counts)
         recent = list(_recent)
+        cost = dict(_cost)
+        by_model = dict(_by_model)
 
     solves = counts.get(SOLVE_COMPLETED, 0)
     failed_open = counts.get(VERIFY_FAILED_OPEN, 0)
@@ -105,10 +107,6 @@ def snapshot() -> dict:
         status = "degraded"
     else:
         status = "unverified"
-
-    with _lock:
-        cost = dict(_cost)
-        by_model = dict(_by_model)
 
     return {
         "status": status,
@@ -132,6 +130,26 @@ def snapshot() -> dict:
         "uptime_seconds": int(time.time() - _started),
         "recent_degradations": recent[-10:],
         "counts": counts,
+    }
+
+
+def public_snapshot() -> dict:
+    """
+    Privacy-safe verification health summary for unauthenticated `/api/health/`.
+    Preserves all aggregate fields consumed by `PenpalAPI.VerificationHealth`
+    in Settings while omitting `recent_degradations` details, model breakdowns,
+    and USD spend.
+    """
+    full = snapshot()
+    return {
+        "status": full["status"],
+        "verification_coverage": full["verification_coverage"],
+        "solves": full["solves"],
+        "verified": full["verified"],
+        "failed_open": full["failed_open"],
+        "caught_errors": full["caught_errors"],
+        "corrections_applied": full["corrections_applied"],
+        "cas_hits": full["cas_hits"],
     }
 
 

@@ -3506,3 +3506,174 @@ class CloudflareWorkerRouterTests(GeminiTestCase):
         payload = json.loads(response.body.decode("utf-8"))
         self.assertEqual(payload["reply"], "Worker fetch reply")
 
+
+class ProductionHardeningTests(GeminiTestCase):
+    """Regression suite for production-readiness security and correctness fixes."""
+
+    def setUp(self):
+        super().setUp()
+        access.reset()
+        self.addCleanup(access.reset)
+
+    def test_mathengine_blocks_code_execution_and_complexity_bombs(self):
+        malicious = (
+            "__import__('os').system('echo pwned')",
+            "(1).__class__.__bases__[0]",
+            "d/dx __import__('os').getcwd()",
+            "det [[__import__('os')]]",
+            "9^9^9",
+            "999999!",
+            "999999^50000",
+        )
+        for expr in malicious:
+            self.assertEqual(mathengine.cas_hint(expr), "", msg=expr)
+
+    def test_worker_env_without_tokens_fails_closed_in_production(self):
+        from . import router
+
+        class UnconfiguredProdWorkerEnv:
+            GEMINI_API_KEY = "worker-key"
+            GEMINI_MODEL = "fake-model"
+
+        res = router.dispatch(
+            "POST",
+            "https://penpal.workers.dev/api/chat/",
+            {"Content-Type": "application/json"},
+            b'{"message": "hi"}',
+            env=UnconfiguredProdWorkerEnv(),
+        )
+        self.assertEqual(res.status, 503)
+
+    def test_non_ascii_token_returns_401_not_500(self):
+        from . import router
+
+        class AuthEnv:
+            GEMINI_API_KEY = "worker-key"
+            PENPAL_TOKENS = "ascii-secret-token"
+
+        res = router.dispatch(
+            "POST",
+            "/api/chat/",
+            {"Authorization": "Bearer “smart-quoted-token—🚀”"},
+            b'{"message": "hi"}',
+            env=AuthEnv(),
+        )
+        self.assertEqual(res.status, 401)
+
+    def test_worker_fetch_rejects_unauthenticated_or_oversized_before_reading_body(self):
+        import asyncio
+        from src.worker import Default
+
+        class BombRequest:
+            method = "POST"
+            url = "https://penpal.workers.dev/api/chat/"
+            headers = {"Content-Type": "application/json", "Content-Length": "50000000"}
+            body_read = False
+
+            async def text(self):
+                BombRequest.body_read = True
+                return '{"message": "never read"}'
+
+        class AuthEnv:
+            GEMINI_API_KEY = "worker-key"
+            PENPAL_TOKENS = "secret"
+
+        worker = Default(ctx=None, env=AuthEnv())
+        res = asyncio.run(worker.fetch(BombRequest()))
+        self.assertEqual(res.status, 413)
+        self.assertFalse(BombRequest.body_read)
+
+    def test_svg_xmlns_allowed_and_unsafe_markup_blocked_in_interactive_html(self):
+        valid_svg = {
+            "reply": "Built an SVG.",
+            "title": "Vector Plot",
+            "html": (
+                '<div id="viz"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+                '<circle cx="50" cy="50" r="40"/></svg></div>'
+                '<script>document.createElementNS("http://www.w3.org/2000/svg", "line");</script>'
+            ),
+            "preferred_height": 260,
+            "manifest": {"version": 1, "domains": [], "capabilities": [], "dependencies": []},
+        }
+        cleaned = gemini._clean_interactive_result(valid_svg)
+        self.assertEqual(cleaned["manifest"]["domains"], [])
+
+        for unsafe_html in (
+            '<div><iframe srcdoc="<script>alert(1)</script>"></iframe></div>',
+            '<div><a href="javascript: alert(1)">x</a></div>',
+            '<div><script>window.webkit?.messageHandlers</script></div>',
+        ):
+            with self.assertRaises(gemini.GeminiError, msg=unsafe_html):
+                gemini._clean_interactive_result({**valid_svg, "html": unsafe_html})
+
+    def test_seal_fragment_preserves_js_less_than_operator(self):
+        truncated = '<div id="x"></div><script>for (let i = 0; i < 10; i++) { run(i); }'
+        sealed = gemini._seal_fragment(truncated)
+        self.assertIn("i < 10", sealed)
+        self.assertTrue(sealed.endswith("</script>"))
+
+    def test_illustrator_safety_block_fails_closed(self):
+        class BlockedCandidate:
+            finish_reason = "SAFETY"
+            content = None
+
+        class BlockedResponse:
+            text = ""
+            candidates = [BlockedCandidate()]
+            prompt_feedback = None
+            usage_metadata = None
+
+        class BlockedModels:
+            def generate_content(self, model, contents, config):
+                return BlockedResponse()
+
+        with patch.object(gemini, "_client", lambda: FakeClient(BlockedModels())):
+            gate = gemini._gate_illustration("unsafe prompt", quality="detailed")
+        self.assertEqual(gate["kind"], "refusal")
+
+    def test_cas_agreement_accepts_decimal_approx_and_rejects_false_equality(self):
+        self.assertTrue(gemini._agrees_with_cas("Ans: x = 2/3 ≈ 0.667", "2/3"))
+        self.assertFalse(gemini._agrees_with_cas("Ans: 2 + 2 = 5", "5"))
+
+    def test_arranger_tables_and_checklists_preserve_row_newlines(self):
+        plan = json.dumps({
+            "title": "Cells", "template": "two-column", "reply": "Here.",
+            "sections": [
+                {"id": "t1", "role": "reference", "capability": "companion",
+                 "block": "table", "prompt": "Compare plant and animal cells.",
+                 "span": "half", "priority": 1},
+                {"id": "c1", "role": "checklist", "capability": "companion",
+                 "block": "checklist", "prompt": "Revision checklist.",
+                 "span": "half", "priority": 2},
+            ],
+        })
+
+        def solver(contents):
+            asked = "".join(getattr(p, "text", "") or "" for p in contents[-1].parts)
+            if "Compare plant" in asked:
+                return "Part | Plant | Animal\nCell wall | Yes | No"
+            if "Revision checklist" in asked:
+                return "Review nucleus\nDraw membrane"
+            return plan
+
+        self.install(solver=solver)
+        page = gemini.arrange_page("cells study sheet")
+        self.assertIn("\n", page["sections"][0]["text"])
+        self.assertIn("\n", page["sections"][1]["text"])
+
+    def test_tracer_handles_transparent_rgba_line_art(self):
+        import io
+        from PIL import Image, ImageDraw
+        from . import tracer
+
+        img = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((30, 30, 170, 170), outline=(0, 0, 0, 255), width=4)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+
+        traced = tracer.trace(buf.getvalue(), quality="quick")
+        self.assertEqual(traced["kind"], "strokes")
+        self.assertTrue(traced["strokes"])
+
+

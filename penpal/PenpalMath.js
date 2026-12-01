@@ -549,7 +549,13 @@ var nerdamer=function(e){"use strict";var d=new P,S=e.bigInt,k=e.bigDec;k.set({p
     if (line.endsWith("=") && !line.endsWith("==")) {
       line = line.slice(0, -1).trim();
     }
-    if (!line) return null;
+    if (!line || line.length > 200) return null;
+    // Block range syntax (e.g. 1:99999999 DenseMatrix OOM) and runaway factorials/exponents.
+    if (line.indexOf(":") !== -1 || /!\s*!/.test(line)) return null;
+    var factMatch = line.match(/(\d+)\s*!/);
+    if (factMatch && Number(factMatch[1]) > 170) return null;
+    var expMatch = line.match(/\^\s*\(?\s*[+-]?\s*(\d{4,})/);
+    if (expMatch && Number(expMatch[1]) > 1000) return null;
 
     // A bare number ("5=") isn't a question — nothing to compute.
     if (/^\s*[+-]?\s*(?:\d[\d,]*(?:\.\d+)?|\.\d+)\s*$/.test(line)) return null;

@@ -14,15 +14,22 @@
 //
 
 import Foundation
+import os
 
 // nonisolated: writes run on a background queue by design — this must not
 // inherit the project's default MainActor isolation.
-nonisolated final class DebouncedSaver {
+nonisolated final class DebouncedSaver: @unchecked Sendable {
 
     /// One serial queue for all stores — writes never contend with the UI.
     private static let queue = DispatchQueue(label: "penpal.disk-writer", qos: .utility)
 
-    private var pending: DispatchWorkItem?
+    private struct State {
+        var token: UInt64 = 0
+        var pendingItem: DispatchWorkItem?
+        var pendingWork: (() -> Void)?
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
     private let delay: TimeInterval
 
     init(delay: TimeInterval = 0.8) {
@@ -32,17 +39,58 @@ nonisolated final class DebouncedSaver {
     /// Replaces any not-yet-run write with this one.
     /// The closure must only capture value-type snapshots (thread safety).
     func schedule(_ work: @escaping () -> Void) {
-        pending?.cancel()
-        let item = DispatchWorkItem(block: work)
-        pending = item
-        Self.queue.asyncAfter(deadline: .now() + delay, execute: item)
+        let item: DispatchWorkItem = lock.withLock { state in
+            state.pendingItem?.cancel()
+            state.token &+= 1
+            let currentToken = state.token
+            state.pendingWork = work
+            let scheduled = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let body: (() -> Void)? = self.lock.withLock { s in
+                    guard s.token == currentToken else { return nil }
+                    let captured = s.pendingWork
+                    s.pendingWork = nil
+                    s.pendingItem = nil
+                    return captured
+                }
+                body?()
+            }
+            state.pendingItem = scheduled
+            return scheduled
+        }
+        if delay <= 0 {
+            Self.queue.async(execute: item)
+        } else {
+            Self.queue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    /// Synchronously executes any pending write on `Self.queue` and waits for
+    /// in-flight disk writes to finish before returning (used on backgrounding
+    /// or before switching hand profiles so no mutation is ever lost).
+    func flushSync() {
+        let immediate: (() -> Void)? = lock.withLock { state in
+            state.pendingItem?.cancel()
+            state.pendingItem = nil
+            state.token &+= 1
+            let captured = state.pendingWork
+            state.pendingWork = nil
+            return captured
+        }
+        Self.queue.sync {
+            immediate?()
+        }
     }
 
     /// Drops a not-yet-run write. Use before an out-of-band replace (import)
     /// so a stale snapshot cannot overwrite the new file a moment later.
     func cancel() {
-        pending?.cancel()
-        pending = nil
+        lock.withLock { state in
+            state.pendingItem?.cancel()
+            state.pendingItem = nil
+            state.pendingWork = nil
+            state.token &+= 1
+        }
     }
 
     /// Encode-and-write helper for the common Codable-snapshot case.

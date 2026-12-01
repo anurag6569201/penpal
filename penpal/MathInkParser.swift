@@ -630,8 +630,9 @@ enum MathInkParser {
     }
 
     private static func points(_ s: PKStroke) -> [CGPoint] {
-        Array(s.path.interpolatedPoints(by: .distance(max(1.5, s.renderBounds.height / 12))))
-            .map(\.location)
+        let tx = s.transform
+        return Array(s.path.interpolatedPoints(by: .distance(max(1.5, s.renderBounds.height / 12))))
+            .map { $0.location.applying(tx) }
     }
 
     private static func isStraight(_ s: PKStroke) -> Bool {

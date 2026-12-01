@@ -131,7 +131,12 @@ final class HandwritingSettings: ObservableObject {
         // inside a code block), so it can no longer also mean "draw": one
         // input cannot carry both meanings without guessing. V3 key so the
         // old stored preference doesn't reinstate finger drawing.
-        pencilOnly = defaults.object(forKey: "penpal.settings.pencilOnlyV3") as? Bool ?? true
+        // On iPhone, Apple Pencil hardware is unavailable — always enable
+        // finger drawing so the app works immediately out of the box.
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        pencilOnly = isPhone
+            ? false
+            : (defaults.object(forKey: "penpal.settings.pencilOnlyV3") as? Bool ?? true)
         drawAndHoldShapes = defaults.object(forKey: "penpal.settings.drawAndHoldShapes") as? Bool ?? true
         inkColorName = defaults.string(forKey: "penpal.settings.inkColor") ?? "indigo"
         customColorHex = defaults.string(forKey: "penpal.settings.customColorHex") ?? "#3B3B3B"
@@ -150,11 +155,17 @@ final class HandwritingSettings: ObservableObject {
         replyFontName = defaults.string(forKey: "penpal.settings.replyFont") ?? "SnellRoundhand"
         let bundledURL = Self.bundledAPIBaseURL
         let savedBaseURL = defaults.string(forKey: "penpal.settings.apiBaseURL")
+        let didMigrateCloudURL = defaults.bool(forKey: "penpal.settings.migratedBundledCloudURL.v1")
         let upgradedToBundledCloud: Bool
-        if let bundledURL, (savedBaseURL == nil || Self.isLocalDevURL(savedBaseURL ?? "")) {
+        if let bundledURL,
+           (savedBaseURL == nil || (!didMigrateCloudURL && Self.isLocalDevURL(savedBaseURL ?? ""))) {
             apiBaseURL = bundledURL
+            defaults.set(true, forKey: "penpal.settings.migratedBundledCloudURL.v1")
             upgradedToBundledCloud = (savedBaseURL != bundledURL)
         } else {
+            if bundledURL != nil {
+                defaults.set(true, forKey: "penpal.settings.migratedBundledCloudURL.v1")
+            }
             apiBaseURL = savedBaseURL ?? bundledURL ?? "http://127.0.0.1:8000"
             upgradedToBundledCloud = false
         }
@@ -201,6 +212,7 @@ final class HandwritingSettings: ObservableObject {
 
     func resetAPIBaseURLToDefault() {
         apiBaseURL = Self.bundledAPIBaseURL ?? "http://127.0.0.1:8000"
+        UserDefaults.standard.removeObject(forKey: "penpal.accessToken")
     }
     /// only a fallback for “Match my pen” before the tool picker has a color.
     func replyInkColor(matching sourceColor: UIColor? = nil) -> UIColor {

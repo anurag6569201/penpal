@@ -22,10 +22,13 @@ _worker_env: contextvars.ContextVar[dict[str, Any] | None] = contextvars.Context
 _DEFAULTS: dict[str, Any] = {
     "GEMINI_API_KEY": "",
     "GEMINI_MODEL": "gemini-2.5-flash",
+    "GEMINI_FAST_MODEL": "",
     "GEMINI_VERIFY_MODEL": "",
     "GEMINI_IMPORT_MODEL": "",
     "GEMINI_ILLUSTRATOR_MODEL": "",
     "GEMINI_IMAGE_MODEL": "gemini-2.5-flash-image",
+    "GEMINI_DETAILED_IMAGE_MODEL": "gemini-3-pro-image",
+    "GEMINI_TIMEOUT_SECONDS": 240,
     "ILLUSTRATOR_TRACE_ENABLED": True,
     "GEMINI_LANGUAGE_MODEL": "",
     "GEMINI_DEBATE_MODEL": "",
@@ -34,7 +37,12 @@ _DEFAULTS: dict[str, Any] = {
     "RATE_LIMIT_PER_MINUTE": 20,
     "RATE_LIMIT_PER_DAY": 500,
     "PENPAL_DEV": False,
+    "DEV_MODE": False,
+    "CORS_ALLOWED_ORIGINS": [],
 }
+
+_BOOL_KEYS = {"ILLUSTRATOR_TRACE_ENABLED", "PENPAL_DEV", "DEV_MODE"}
+_INT_KEYS = {"RATE_LIMIT_PER_MINUTE", "RATE_LIMIT_PER_DAY", "GEMINI_TIMEOUT_SECONDS"}
 
 
 def parse_tokens(raw: Any) -> set[str]:
@@ -45,16 +53,33 @@ def parse_tokens(raw: Any) -> set[str]:
     return set()
 
 
+def _parse_origins(raw: Any) -> list[str]:
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return [str(o).strip() for o in raw if str(o).strip()]
+    if isinstance(raw, str):
+        return [o.strip() for o in raw.split(",") if o.strip()]
+    return []
+
+
+def _is_js_undefined(val: Any) -> bool:
+    return type(val).__name__ == "JsUndefined"
+
+
 def _coerce(name: str, value: Any) -> Any:
-    if value is None:
+    if value is None or _is_js_undefined(value):
         return None
     if name == "PENPAL_TOKENS":
         return parse_tokens(value)
-    if name in ("ILLUSTRATOR_TRACE_ENABLED", "PENPAL_DEV"):
+    if name == "CORS_ALLOWED_ORIGINS":
+        return _parse_origins(value)
+    if name in _BOOL_KEYS:
         if isinstance(value, bool):
             return value
-        return str(value).strip().lower() not in ("0", "false", "no", "off", "")
-    if name in ("RATE_LIMIT_PER_MINUTE", "RATE_LIMIT_PER_DAY"):
+        s = str(value).strip().lower()
+        if not s:
+            return bool(_DEFAULTS.get(name, False))
+        return s in ("1", "true", "yes", "on")
+    if name in _INT_KEYS:
         try:
             return int(value)
         except (TypeError, ValueError):
@@ -62,33 +87,53 @@ def _coerce(name: str, value: Any) -> Any:
     return str(value)
 
 
+def _read_attr_or_key(env: Any, key: str) -> Any:
+    if isinstance(env, dict):
+        return env.get(key, None)
+    try:
+        val = getattr(env, key, None)
+    except Exception:  # noqa: BLE001
+        return None
+    return None if _is_js_undefined(val) else val
+
+
 def extract_env_dict(env: Any) -> dict[str, Any]:
     """Convert a Cloudflare Worker `env` object or mapping into a Python dict."""
     if env is None:
         return {}
-    if isinstance(env, dict):
-        out: dict[str, Any] = {}
-        for k in _DEFAULTS:
-            if k in env and env[k] is not None:
-                out[k] = _coerce(k, env[k])
-        return out
-    out = {}
+    out: dict[str, Any] = {}
     for k in _DEFAULTS:
-        try:
-            val = getattr(env, k, None)
-        except Exception:  # noqa: BLE001
-            val = None
+        val = _read_attr_or_key(env, k)
+        if val is None and k == "ILLUSTRATOR_TRACE_ENABLED":
+            val = _read_attr_or_key(env, "ILLUSTRATOR_TRACE")
         if val is not None:
-            # Guard against JS `undefined` bridged via Pyodide FFI
-            if type(val).__name__ == "JsUndefined":
-                continue
-            out[k] = _coerce(k, val)
+            coerced = _coerce(k, val)
+            if coerced is not None:
+                out[k] = coerced
+
+    # A bound Worker `env` is a production/Worker isolate unless it explicitly
+    # opts into PENPAL_DEV=1. Setting explicit defaults on `out` ensures an
+    # unset PENPAL_TOKENS on Cloudflare Workers fails closed rather than
+    # falling through to host environment or permissive defaults.
+    dev = bool(out.get("PENPAL_DEV", False) or out.get("DEV_MODE", False))
+    out["PENPAL_DEV"] = dev
+    out["DEV_MODE"] = dev
+    out.setdefault("PENPAL_TOKENS", set())
     return out
+
+
+def has_bound_worker_env() -> bool:
+    """True when executing inside an active Cloudflare Worker `env` binding."""
+    bound = _worker_env.get()
+    return bool(bound)
 
 
 @contextmanager
 def bind_worker_env(env: Any):
     """Bind Cloudflare Worker `self.env` for the duration of a request."""
+    if env is None:
+        yield {}
+        return
     extracted = extract_env_dict(env)
     token = _worker_env.set(extracted)
     try:
@@ -126,18 +171,26 @@ class RuntimeSettings:
         dj = _django_settings()
         if dj is not None and hasattr(dj, name):
             return getattr(dj, name)
+        if name == "PENPAL_DEV" and dj is not None and hasattr(dj, "DEV_MODE"):
+            return bool(getattr(dj, "DEV_MODE"))
 
-        if name in os.environ:
-            val = os.environ[name]
-            if name == "ILLUSTRATOR_TRACE_ENABLED":
-                return val.strip().lower() not in ("0", "false", "no", "off")
-            coerced = _coerce(name, val)
+        env_val = os.environ.get(name)
+        if env_val is None and name == "ILLUSTRATOR_TRACE_ENABLED":
+            env_val = os.environ.get("ILLUSTRATOR_TRACE")
+        if env_val is None and name == "DEV_MODE":
+            env_val = os.environ.get("PENPAL_DEV")
+        if env_val is not None:
+            coerced = _coerce(name, env_val)
             if coerced is not None:
                 return coerced
 
         if name in _DEFAULTS:
             default = _DEFAULTS[name]
-            return set(default) if isinstance(default, set) else default
+            if isinstance(default, set):
+                return set(default)
+            if isinstance(default, list):
+                return list(default)
+            return default
 
         raise AttributeError(f"RuntimeSettings has no attribute {name!r}")
 

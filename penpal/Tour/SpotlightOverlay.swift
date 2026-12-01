@@ -12,6 +12,7 @@ struct SpotlightOverlay: View {
     @ObservedObject var coordinator = TourCoordinator.shared
     let anchors: [TourAnchorID: Anchor<CGRect>]
     let proxy: GeometryProxy
+    var drawerPresented: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dashPhase: CGFloat = 0
@@ -29,7 +30,7 @@ struct SpotlightOverlay: View {
                     .foregroundStyle(Color.black.opacity(0.55))
                     .ignoresSafeArea()
                     .contentShape(SpotlightMask(targetRect: targetRect), eoFill: true)
-                    .allowsHitTesting(targetRect == nil) // Allow taps through cutout to target control
+                    .allowsHitTesting(targetRect == nil && !drawerPresented) // Allow taps through cutout and when drawer is open
 
                 // If anchor is .page, render the interactive "Try In This Space" overlay pad
                 if let targetRect, currentStep.anchor == .page {
@@ -77,10 +78,13 @@ struct SpotlightOverlay: View {
 
         // Special handling: page surface provides an explicit interactive practice arena
         if anchorID == .page {
-            let width = min(proxy.size.width - 64, 620)
-            let height: CGFloat = 280
+            let width = min(max(180, proxy.size.width - 64), 620)
+            let bottomClearance = max(92, proxy.safeAreaInsets.bottom + 76)
+            let minTop = max(72, proxy.safeAreaInsets.top + 64)
+            let maxTop = max(minTop, proxy.size.height - bottomClearance - 160)
+            let y = min(maxTop, max(minTop, proxy.size.height * 0.50 + 24))
+            let height = min(280, max(130, proxy.size.height - y - bottomClearance))
             let x = proxy.size.width / 2 - width / 2
-            let y = proxy.size.height / 2 + 50
             return CGRect(x: x, y: y, width: width, height: height)
         }
 

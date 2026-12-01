@@ -57,20 +57,43 @@ PRUNE_REL_DIRS = (
     "sympy/vector",
 )
 
+PRUNE_DIST_PREFIXES = (
+    "cryptography-",
+    "cffi-",
+    "pycparser-",
+    "pyasn1-",
+    "pyasn1_modules-",
+    "latex2sympy2_extended-",
+    "antlr4",
+)
+
 
 def sync() -> None:
     CHAT_DEST.mkdir(parents=True, exist_ok=True)
+    expected = set(RUNTIME_MODULES)
+    for existing in list(CHAT_DEST.iterdir()):
+        if existing.is_dir():
+            shutil.rmtree(existing, ignore_errors=True)
+        elif existing.name not in expected:
+            existing.unlink(missing_ok=True)
+
     for name in RUNTIME_MODULES:
         shutil.copy2(CHAT_SRC / name, CHAT_DEST / name)
 
     if not PYTHON_MODULES.exists():
         return
 
-    # 1. Remove unused subpackages
+    # 1. Remove unused subpackages and orphaned CFFI binaries / dist-info
     for rel in PRUNE_REL_DIRS:
         target = PYTHON_MODULES / rel
         if target.exists():
             shutil.rmtree(target, ignore_errors=True)
+
+    for entry in list(PYTHON_MODULES.iterdir()):
+        if entry.is_file() and entry.name.startswith("_cffi_backend"):
+            entry.unlink(missing_ok=True)
+        elif entry.is_dir() and entry.name.endswith(".dist-info") and entry.name.startswith(PRUNE_DIST_PREFIXES):
+            shutil.rmtree(entry, ignore_errors=True)
 
     # 2. Remove embedded test suites and Cython/type stub files (*.pyi, *.pxd, *.pyc)
     for path in list(PYTHON_MODULES.rglob("*")):

@@ -124,6 +124,7 @@ enum StrokeFont {
         "D": Glyph(width: 0.64, strokes: [p(0.07, 1.6, 0.07, 0),
                                           p(0.07, 1.6, 0.35, 1.55, 0.55, 1.15, 0.57, 0.8, 0.53, 0.4, 0.33, 0.04, 0.07, 0)]),
         "E": Glyph(width: 0.56, strokes: [p(0.50, 1.6, 0.07, 1.6, 0.07, 0, 0.50, 0), p(0.07, 0.82, 0.40, 0.82)]),
+        "F": Glyph(width: 0.54, strokes: [p(0.50, 1.6, 0.07, 1.6, 0.07, 0), p(0.07, 0.84, 0.42, 0.84)]),
         "G": Glyph(width: 0.68, strokes: [.arc(cx: 0.36, cy: 0.8, rx: 0.30, ry: 0.80, a0: 55, a1: 330),
                                           p(0.64, 0.40, 0.62, 0.58, 0.40, 0.58)]),
         "H": Glyph(width: 0.66, strokes: [p(0.07, 1.6, 0.07, 0), p(0.58, 1.6, 0.58, 0), p(0.07, 0.8, 0.58, 0.8)]),
@@ -136,6 +137,8 @@ enum StrokeFont {
         "O": Glyph(width: 0.70, strokes: [.arc(cx: 0.35, cy: 0.8, rx: 0.30, ry: 0.80, a0: 90, a1: 450)]),
         "P": Glyph(width: 0.58, strokes: [p(0.07, 1.6, 0.07, 0),
                                           p(0.07, 1.55, 0.42, 1.5, 0.50, 1.2, 0.42, 0.9, 0.07, 0.82)]),
+        "Q": Glyph(width: 0.72, strokes: [.arc(cx: 0.35, cy: 0.8, rx: 0.30, ry: 0.80, a0: 90, a1: 450),
+                                          p(0.42, 0.32, 0.68, -0.06)]),
         "R": Glyph(width: 0.60, strokes: [p(0.07, 1.6, 0.07, 0),
                                           p(0.07, 1.55, 0.42, 1.5, 0.50, 1.2, 0.42, 0.9, 0.07, 0.82),
                                           p(0.24, 0.82, 0.54, 0)]),
@@ -145,7 +148,9 @@ enum StrokeFont {
         "U": Glyph(width: 0.64, strokes: [p(0.07, 1.6, 0.07, 0.35, 0.18, 0.03, 0.40, 0.02, 0.55, 0.25, 0.57, 0.5, 0.57, 1.6)]),
         "V": Glyph(width: 0.62, strokes: [p(0.04, 1.6, 0.31, 0, 0.58, 1.6)]),
         "W": Glyph(width: 0.86, strokes: [p(0.02, 1.6, 0.20, 0, 0.40, 1.1, 0.60, 0, 0.78, 1.6)]),
+        "X": Glyph(width: 0.62, strokes: [p(0.05, 1.6, 0.57, 0), p(0.57, 1.6, 0.05, 0)]),
         "Y": Glyph(width: 0.60, strokes: [p(0.04, 1.6, 0.30, 0.72), p(0.56, 1.6, 0.30, 0.72, 0.30, 0)]),
+        "Z": Glyph(width: 0.60, strokes: [p(0.05, 1.6, 0.55, 1.6, 0.05, 0.02, 0.56, 0.02)]),
 
         ".": Glyph(width: 0.26, strokes: [.dot(0.10, 0.05)]),
         ",": Glyph(width: 0.26, strokes: [p(0.12, 0.12, 0.04, -0.22)]),
@@ -159,6 +164,8 @@ enum StrokeFont {
         "-": Glyph(width: 0.42, strokes: [p(0.04, 0.52, 0.38, 0.52)]),
         "(": Glyph(width: 0.30, strokes: [.arc(cx: 0.28, cy: 0.65, rx: 0.22, ry: 0.90, a0: 105, a1: 255)]),
         ")": Glyph(width: 0.30, strokes: [.arc(cx: 0.02, cy: 0.65, rx: 0.22, ry: 0.90, a0: -75, a1: 75)]),
+        "[": Glyph(width: 0.32, strokes: [p(0.26, 1.55, 0.08, 1.55, 0.08, -0.25, 0.26, -0.25)]),
+        "]": Glyph(width: 0.32, strokes: [p(0.06, 1.55, 0.24, 1.55, 0.24, -0.25, 0.06, -0.25)]),
         "0": Glyph(width: 0.62, strokes: [.arc(cx: 0.31, cy: 0.78, rx: 0.27, ry: 0.76, a0: 90, a1: 450)]),
         "1": Glyph(width: 0.38, strokes: [p(0.06, 1.30, 0.20, 1.55, 0.20, 0.02), p(0.06, 0.02, 0.34, 0.02)]),
         "2": Glyph(width: 0.58, strokes: [p(0.05, 1.28, 0.18, 1.52, 0.40, 1.50, 0.52, 1.30, 0.46, 1.06, 0.05, 0.02, 0.54, 0.02)]),
@@ -203,12 +210,35 @@ enum StrokeFont {
         "∞": Glyph(width: 0.72, strokes: [.arc(cx: 0.20, cy: 0.55, rx: 0.16, ry: 0.24, a0: 30, a1: 390),
                                           .arc(cx: 0.52, cy: 0.55, rx: 0.16, ry: 0.24, a0: 210, a1: 570)]),
         "Δ": Glyph(width: 0.64, strokes: [p(0.32, 1.50, 0.04, 0.02, 0.60, 0.02, 0.32, 1.50)]),
+        "∛": Glyph(width: 0.78, strokes: [
+            p(0.03, 1.38, 0.14, 1.44, 0.22, 1.32, 0.13, 1.18, 0.23, 1.08, 0.14, 0.96, 0.03, 1.02),
+            p(0.06, 0.60, 0.18, 0.66, 0.30, 0.04, 0.46, 1.48, 0.74, 1.48)
+        ]),
         "·": Glyph(width: 0.24, strokes: [.dot(0.11, 0.55)]),
     ]
 
+    static func normalizedCharacter(_ ch: Character) -> Character {
+        switch ch {
+        case "’", "‘", "ʼ", "`": return "'"
+        case "“", "”", "«", "»": return "\""
+        case "−", "–", "—", "‐", "‑": return "-"
+        case "{": return "["
+        case "}": return "]"
+        case "•", "∙", "⋅": return "·"
+        default: return ch
+        }
+    }
+
     static func glyph(for ch: Character) -> Glyph {
-        if let g = glyphs[ch] { return g }
-        if let lower = ch.lowercased().first, let g = glyphs[lower] { return g }
+        let norm = normalizedCharacter(ch)
+        if let g = glyphs[norm] { return g }
+        if let lower = norm.lowercased().first, let g = glyphs[lower] { return g }
+        // Fold diacritics (e.g. é -> e) rather than rendering "?" in prose/languages.
+        let folded = String(norm).folding(options: .diacriticInsensitive, locale: nil)
+        if let base = folded.first, base != norm {
+            if let g = glyphs[base] { return g }
+            if let lower = base.lowercased().first, let g = glyphs[lower] { return g }
+        }
         return glyphs["?"]!
     }
 

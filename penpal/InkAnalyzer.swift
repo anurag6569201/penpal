@@ -351,7 +351,10 @@ enum InkAnalyzer {
     private static func isRule(_ stroke: PKStroke) -> Bool {
         let b = stroke.renderBounds
         guard b.width > 60, b.height < max(14, b.width * 0.14) else { return false }
-        let pts = stroke.path.interpolatedPoints(by: .distance(4)).map(\.location)
+        let tx = stroke.transform
+        let pts = stroke.path.interpolatedPoints(by: .distance(4)).map {
+            $0.location.applying(tx)
+        }
         guard pts.count >= 3 else { return false }
         // Mostly one direction — rules out a squiggle of the same extent.
         let dx = abs((pts.last?.x ?? 0) - (pts.first?.x ?? 0))
@@ -436,7 +439,10 @@ enum InkAnalyzer {
         guard sb.width >= 10, sb.height >= 10,
               sb.width <= 360, sb.height <= 220 else { return nil }
 
-        let pts = scribble.path.interpolatedPoints(by: .distance(3)).map(\.location)
+        let tx = scribble.transform
+        let pts = scribble.path.interpolatedPoints(by: .distance(3)).map {
+            $0.location.applying(tx)
+        }
         guard pts.count >= 12 else { return nil }
 
         var length: CGFloat = 0
@@ -542,7 +548,10 @@ enum InkAnalyzer {
 
         // 1) Single-stroke loop (rectangle, circle, rounded box, sloppy oval).
         for idx in stride(from: all.count - 1, through: scanFloor, by: -1) {
-            let pts = all[idx].path.interpolatedPoints(by: .distance(4)).map(\.location)
+            let tx = all[idx].transform
+            let pts = all[idx].path.interpolatedPoints(by: .distance(4)).map {
+                $0.location.applying(tx)
+            }
             guard let rect = enclosureRect(pointGroups: [pts]) else { continue }
             if let box = problemBox(rect: rect, boxIdxs: [idx], all: all) {
                 return box
@@ -560,8 +569,11 @@ enum InkAnalyzer {
             let dates = segment.map { all[$0].path.creationDate }
             guard let first = dates.min(), let latest = dates.max(),
                   latest.timeIntervalSince(first) < 10 else { continue }
-            let groups = segment.map { i in
-                all[i].path.interpolatedPoints(by: .distance(4)).map(\.location)
+            let groups = segment.map { i -> [CGPoint] in
+                let tx = all[i].transform
+                return all[i].path.interpolatedPoints(by: .distance(4)).map {
+                    $0.location.applying(tx)
+                }
             }
             guard let rect = enclosureRect(pointGroups: groups) else { continue }
             if let box = problemBox(rect: rect, boxIdxs: segment, all: all) {
@@ -716,8 +728,10 @@ enum InkAnalyzer {
             var alts: [CGFloat] = []
             var azs: [CGFloat] = []
             var lastOffset: TimeInterval = 0
+            let tx = stroke.transform
             for point in stroke.path.interpolatedPoints(by: .distance(2.5)) {
-                pts.append(CGPoint(x: point.location.x + dx, y: point.location.y + dy))
+                let loc = point.location.applying(tx)
+                pts.append(CGPoint(x: loc.x + dx, y: loc.y + dy))
                 ws.append(max(1.1, point.size.width))
                 ts.append(point.timeOffset)
                 fs.append(point.force)

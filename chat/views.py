@@ -64,6 +64,9 @@ def _clean_history(raw) -> list:
     return out
 
 
+from .router import MAX_BASE64_CHARS, MAX_REPAIR_HTML_CHARS, sniff_image_mime
+
+
 def _decode_image(data: dict):
     """Shared base64-image extraction. Returns (bytes, error_response)."""
     raw = data.get("image") or ""
@@ -73,6 +76,9 @@ def _decode_image(data: dict):
     # Tolerate data-URL prefixes.
     if "," in raw[:64] and raw.strip().startswith("data:"):
         raw = raw.split(",", 1)[1]
+    if len(raw) > MAX_BASE64_CHARS:
+        return None, Response({"error": "image too large"},
+                              status=status.HTTP_400_BAD_REQUEST)
     try:
         image_bytes = base64.b64decode(raw, validate=True)
     except (binascii.Error, ValueError):
@@ -90,16 +96,11 @@ def _decode_image(data: dict):
 def health(request):
     """
     Liveness plus verification health (PEN-04).
-
-    `verification.status` is the number that matters: "healthy" means answers
-    are actually being checked. "unverified" means the referee is failing and
-    we are shipping unchecked answers that still *look* verified — the exact
-    silent failure BB-03 hid for an unknown period.
     """
     return Response({
         "ok": True,
         "service": "penpal-brain",
-        "verification": telemetry.snapshot(),
+        "verification": telemetry.public_snapshot(),
     })
 
 
@@ -107,12 +108,6 @@ def health(request):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def read_math(request):
-    """
-    Transcribe handwritten maths from an image.
-
-    Body: {"image": "<base64 png>"}
-    Returns: {"expression": "1/2 + 1/3 + 1/6 ="}
-    """
     denied = access.check(request)
     if denied is not None:
         return denied
@@ -123,7 +118,7 @@ def read_math(request):
         return err
 
     try:
-        expression = transcribe_math(image_bytes)
+        expression = transcribe_math(image_bytes, mime_type=sniff_image_mime(image_bytes))
     except GeminiError as exc:
         return Response({"error": str(exc)},
                         status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -135,14 +130,6 @@ def read_math(request):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def solve_math(request):
-    """
-    Solve a boxed handwritten problem straight from its image — no OCR.
-
-    Body: {"image": "<base64 png>",
-           "history": [{"role": ..., "content": ...}, ...]   (optional)
-           "math_detail": "answer"|"compact"|"full"|"proof"  (optional)}
-    Returns: {"reply": "<worked solution>"}
-    """
     denied = access.check(request)
     if denied is not None:
         return denied
@@ -156,11 +143,12 @@ def solve_math(request):
         return Response({"error": "history must be a list"},
                         status=status.HTTP_400_BAD_REQUEST)
     history = _clean_history(data.get("history"))
-    math_detail = str(data.get("math_detail") or "compact").strip().lower()
+    math_detail = str(data.get("math_detail") or "compact").strip().lower()[:20]
 
     try:
         reply = solve_math_image(
             image_bytes,
+            mime_type=sniff_image_mime(image_bytes),
             history=history,
             math_detail=math_detail,
         )
@@ -179,16 +167,6 @@ def solve_math(request):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def worksheet(request):
-    """
-    PEN-15 — solve every problem on a worksheet in one pass.
-
-    Body: {"image": "<base64 png>",
-           "math_detail": "answer"|"compact"|"full"|"proof"  (optional)}
-    Returns: {"problems": [{label, reading, steps, answer, readable}, ...]}
-
-    Structured rather than prose because the app places each answer beside its
-    own problem on the page.
-    """
     denied = access.check(request)
     if denied is not None:
         return denied
@@ -198,10 +176,14 @@ def worksheet(request):
     if err is not None:
         return err
 
-    math_detail = str(data.get("math_detail") or "compact").strip().lower()
+    math_detail = str(data.get("math_detail") or "compact").strip().lower()[:20]
 
     try:
-        problems = solve_worksheet(image_bytes, math_detail=math_detail)
+        problems = solve_worksheet(
+            image_bytes,
+            mime_type=sniff_image_mime(image_bytes),
+            math_detail=math_detail,
+        )
     except GeminiError as exc:
         return Response({"error": str(exc)},
                         status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -217,16 +199,6 @@ def worksheet(request):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def import_page(request):
-    """
-    PEN-35 — photo import. Read an existing paper page and return it as an
-    ordered list of blocks the app rebuilds on a live page: "text"/"math"
-    blocks are written as real ink, "image" blocks (diagrams, tables, photos
-    — anything that can't honestly become handwriting) keep a crop box so
-    the app drops in the real pixels instead of a fake reconstruction.
-
-    Body: {"image": "<base64 png/jpeg>"}
-    Returns: {"blocks": [...], "count": N}
-    """
     denied = access.check(request)
     if denied is not None:
         return denied
@@ -237,7 +209,7 @@ def import_page(request):
         return err
 
     try:
-        blocks = gemini_import_page(image_bytes)
+        blocks = gemini_import_page(image_bytes, mime_type=sniff_image_mime(image_bytes))
     except GeminiError as exc:
         return Response({"error": str(exc)},
                         status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -502,21 +474,22 @@ def vision_turn(request):
     if not isinstance(data.get("history") or [], list):
         return Response({"error": "history must be a list"},
                         status=status.HTTP_400_BAD_REQUEST)
-    mime_type = str(data.get("mime_type") or "image/jpeg").strip().lower()
-    if mime_type not in ("image/jpeg", "image/png"):
+    declared_mime = str(data.get("mime_type") or "image/jpeg").strip().lower()
+    if declared_mime not in ("image/jpeg", "image/png", "image/webp"):
         return Response({"error": "unsupported image type"},
                         status=status.HTTP_400_BAD_REQUEST)
+    mime_type = sniff_image_mime(image_bytes, fallback=declared_mime)
 
     try:
         result = gemini_vision_turn(
             image_bytes=image_bytes,
             mime_type=mime_type,
             capability=capability,
-            message=str(data.get("message") or ""),
+            message=str(data.get("message") or "")[:MAX_MESSAGE_CHARS],
             history=_clean_history(data.get("history")),
-            math_detail=str(data.get("math_detail") or "compact"),
-            language_code=str(data.get("language") or "es-ES"),
-            mood=str(data.get("mood") or "warm").strip().lower(),
+            math_detail=str(data.get("math_detail") or "compact")[:20],
+            language_code=str(data.get("language") or "es-ES")[:20],
+            mood=str(data.get("mood") or "warm").strip().lower()[:30],
             custom_mood=str(data.get("custom_mood") or "").strip()[:500],
         )
     except GeminiError as exc:
@@ -537,13 +510,6 @@ def vision_turn(request):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def check_work(request):
-    """
-    PEN-16 — mark the student's own working, first wrong line only.
-
-    Body: {"image": "<base64 png>"}
-    Returns: {problem, verdict, line_number, line_text, box, reason,
-              correction, final_answer}
-    """
     denied = access.check(request)
     if denied is not None:
         return denied
@@ -554,7 +520,7 @@ def check_work(request):
         return err
 
     try:
-        result = grade_working(image_bytes)
+        result = grade_working(image_bytes, mime_type=sniff_image_mime(image_bytes))
     except GeminiError as exc:
         return Response({"error": str(exc)},
                         status=status.HTTP_503_SERVICE_UNAVAILABLE)
@@ -566,13 +532,6 @@ def check_work(request):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def solve_stream(request):
-    """
-    PEN-28 — server-sent events for a streamed solution.
-
-    Emits `data: {json}\\n\\n` lines of {"type": ..., "text": ...}. The client
-    treats "draft" as provisional (rendered as a ghost) and only commits ink
-    on "final" or "corrected" — see `stream_math_reply` for why.
-    """
     denied = access.check(request)
     if denied is not None:
         return denied
@@ -582,8 +541,11 @@ def solve_stream(request):
     if not message.strip():
         return Response({"error": "message is required"},
                         status=status.HTTP_400_BAD_REQUEST)
+    if not isinstance(data.get("history") or [], list):
+        return Response({"error": "history must be a list"},
+                        status=status.HTTP_400_BAD_REQUEST)
     history = _clean_history(data.get("history"))
-    math_detail = str(data.get("math_detail") or "compact").strip().lower()
+    math_detail = str(data.get("math_detail") or "compact").strip().lower()[:20]
 
     def events():
         try:
@@ -617,7 +579,7 @@ def practice(request):
         return denied
 
     data = request.data if isinstance(request.data, dict) else {}
-    topic = str(data.get("topic") or "").strip()
+    topic = str(data.get("topic") or "").strip()[:200]
     if not topic:
         return Response({"error": "topic is required"},
                         status=status.HTTP_400_BAD_REQUEST)
@@ -625,9 +587,9 @@ def practice(request):
     try:
         result = practice_problem(
             topic=topic,
-            mistake=str(data.get("mistake") or ""),
-            difficulty=str(data.get("difficulty") or "same"),
-            domain=str(data.get("domain") or "math"),
+            mistake=str(data.get("mistake") or "")[:400],
+            difficulty=str(data.get("difficulty") or "same")[:20],
+            domain=str(data.get("domain") or "math")[:20],
         )
     except GeminiError as exc:
         return Response({"error": str(exc)},
@@ -698,6 +660,9 @@ def repair_interactive(request):
     if not html.strip():
         return Response({"error": "html is required"},
                         status=status.HTTP_400_BAD_REQUEST)
+    if len(html) > MAX_REPAIR_HTML_CHARS:
+        return Response({"error": "html too large"},
+                        status=status.HTTP_400_BAD_REQUEST)
     if manifest is not None and not isinstance(manifest, dict):
         return Response({"error": "manifest must be an object"},
                         status=status.HTTP_400_BAD_REQUEST)
@@ -709,7 +674,7 @@ def repair_interactive(request):
         result = repair_interactive_block(
             html=html,
             manifest=manifest,
-            diagnostics=diagnostics,
+            diagnostics=diagnostics[:8],
             title=str(data.get("title") or "Interactive Block")[:80],
         )
     except GeminiError as exc:
@@ -746,7 +711,7 @@ def chat(request):
     data = request.data if isinstance(request.data, dict) else {}
     message = data.get("message") or data.get("text") or ""
     history = data.get("history") or []
-    conversation_id = data.get("conversation_id") or ""
+    conversation_id = str(data.get("conversation_id") or "")[:100]
     # Capability routing: "companion" (default) or "mathematician".
     capability = str(data.get("capability") or "companion").strip().lower()
     mood = str(data.get("mood") or "warm").strip().lower()

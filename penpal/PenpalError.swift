@@ -63,10 +63,17 @@ enum PenpalError {
         case 500...599:
             return "My brain is having a moment. Your work is safe — try again shortly."
         case 400...499:
-            // The server's own message is written for a person (chat/views.py),
-            // so prefer it when there is one.
+            // Prefer short plain-text server guidance; never dump raw HTML
+            // error pages or multi-kilobyte JSON blobs into user alerts.
             let detail = body.trimmingCharacters(in: .whitespacesAndNewlines)
-            return detail.isEmpty ? "I couldn't make sense of that one." : detail
+            if detail.isEmpty
+                || detail.count > 220
+                || detail.localizedCaseInsensitiveContains("<html")
+                || detail.hasPrefix("<!")
+                || detail.hasPrefix("{") {
+                return "I couldn't make sense of that request. Your work is safe on the page."
+            }
+            return detail
         default:
             return "Something went wrong reaching my brain. Your work is safe."
         }

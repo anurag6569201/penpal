@@ -127,7 +127,13 @@ enum GraphPlotter {
                      in frame: CGRect,
                      xRange: ClosedRange<Double> = -10...10,
                      samples: Int = 220) -> Plot? {
-        guard frame.width > 40, frame.height > 40 else { return nil }
+        guard !frame.isNull, !frame.isInfinite,
+              frame.minX.isFinite, frame.minY.isFinite,
+              frame.size.width.isFinite, frame.size.height.isFinite,
+              frame.size.width > 40, frame.size.height > 40,
+              samples >= 2,
+              xRange.lowerBound.isFinite, xRange.upperBound.isFinite,
+              xRange.upperBound > xRange.lowerBound else { return nil }
 
         // 1. Sample into segments. Two things break a segment:
         //
@@ -373,7 +379,8 @@ enum GraphPlotter {
 
     private static func handDrawnLine(from a: CGPoint, to b: CGPoint,
                                       duration: TimeInterval = 0.35) -> InkStroke {
-        let steps = max(4, Int(hypot(b.x - a.x, b.y - a.y) / 12))
+        let len = hypot(b.x - a.x, b.y - a.y)
+        let steps = len.isFinite ? max(4, min(2048, Int(len / 12))) : 4
         let points = (0...steps).map { i -> CGPoint in
             let t = CGFloat(i) / CGFloat(steps)
             let drift = sin(Double(t) * 3.1) * 0.7

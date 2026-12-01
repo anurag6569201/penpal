@@ -85,7 +85,10 @@ enum SmartShapeEngine {
 
     /// Recognizes a geometric shape from a completed PencilKit stroke.
     static func recognize(stroke: PKStroke, context: SnapContext = .none) -> RecognizedShape? {
-        let pts = stroke.path.interpolatedPoints(by: .distance(3)).map(\.location)
+        let tx = stroke.transform
+        let pts = stroke.path.interpolatedPoints(by: .distance(3)).map {
+            $0.location.applying(tx)
+        }
         return recognize(points: pts, context: context)
     }
 
@@ -137,11 +140,12 @@ enum SmartShapeEngine {
         var anchors: [CGPoint] = []
         for stroke in strokes.suffix(limit) {
             let path = stroke.path
+            let tx = stroke.transform
             guard path.count >= 2 else { continue }
-            anchors.append(path[0].location)
-            anchors.append(path[path.count - 1].location)
+            anchors.append(path[0].location.applying(tx))
+            anchors.append(path[path.count - 1].location.applying(tx))
             // Also sample sharp corners from multi-vertex shapes (squares, triangles, L-shapes).
-            let pts = path.interpolatedPoints(by: .distance(6)).map(\.location)
+            let pts = path.interpolatedPoints(by: .distance(6)).map { $0.location.applying(tx) }
             if pts.count >= 6 {
                 let b = boundingRect(of: pts)
                 let diag = hypot(b.width, b.height)
@@ -246,8 +250,11 @@ enum SmartShapeEngine {
     /// Synthesizes a native `PKStroke` matching the ink & stroke width of `template`
     /// with razor-sharp corners and clean PencilKit geometry.
     static func makeStroke(for shape: RecognizedShape, matching template: PKStroke) -> PKStroke? {
-        guard let points = polylines(for: shape).first, points.count >= 2 else { return nil }
-        let width = medianWidth(of: template)
+        guard let rawPoints = polylines(for: shape).first else { return nil }
+        let points = rawPoints.filter { $0.x.isFinite && $0.y.isFinite }
+        guard points.count >= 2 else { return nil }
+        let rawWidth = medianWidth(of: template)
+        let width = (rawWidth.isFinite && rawWidth > 0) ? rawWidth : 3
         let size = CGSize(width: width, height: width)
         let strokePoints = points.enumerated().map { idx, loc in
             PKStrokePoint(

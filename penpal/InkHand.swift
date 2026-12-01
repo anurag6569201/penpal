@@ -728,6 +728,20 @@ final class FragmentBank {
 
     private let saver = DebouncedSaver()
 
+    func flush() { saver.flushSync() }
+    func cancelPendingSave() { saver.cancel() }
+
+    func reloadForActiveHand(fallbackWords: [String: [PersonalGlyph]]) {
+        saver.cancel()
+        fragments = [:]
+        connectors = [:]
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            load()
+        } else if !fallbackWords.isEmpty {
+            rebuild(words: fallbackWords)
+        }
+    }
+
     private func save() {
         let snapshot = Persist(fragments: fragments, connectors: connectors)
         let url = fileURL

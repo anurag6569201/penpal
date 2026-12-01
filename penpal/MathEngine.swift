@@ -17,7 +17,7 @@
 import Foundation
 import JavaScriptCore
 
-final class MathEngine {
+nonisolated final class MathEngine: @unchecked Sendable {
 
     static let shared = MathEngine()
 
@@ -33,13 +33,29 @@ final class MathEngine {
         queue.async { _ = self.ensureLoaded() }
     }
 
+    private static func isSafeInput(_ line: String) -> Bool {
+        // Block math.js range syntax (`1:99999999` allocates huge DenseMatrix)
+        // and huge factorials / integer exponents that stall symbolic CAS.
+        if line.contains(":") { return false }
+        if line.range(of: #"!\s*!"#, options: .regularExpression) != nil { return false }
+        if let match = line.range(of: #"(\d+)\s*!"#, options: .regularExpression) {
+            let digits = line[match].prefix { $0.isNumber }
+            if let n = Int(digits), n > 170 { return false }
+        }
+        if let expMatch = line.range(of: #"\^\s*\(?\s*[+-]?\s*(\d{4,})"#, options: .regularExpression) {
+            let digits = line[expMatch].filter(\.isNumber)
+            if (Int(digits) ?? 9999) > 1000 { return false }
+        }
+        return true
+    }
+
     /// Evaluates everything before the trailing "=". Returns e.g. "10",
     /// "11/12 = 0.916667", or "x = 4, x = 2" — nil when unsolvable.
     /// Optional `variables` binds page-level variable assignments (e.g. `r = 5`).
     /// Thread-safe: hops to the engine's own queue.
     func solve(_ line: String, variables: [String: Double] = [:]) -> String? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 200 else { return nil }
+        guard !trimmed.isEmpty, trimmed.count <= 200, Self.isSafeInput(trimmed) else { return nil }
         return queue.sync {
             guard let ctx = ensureLoaded(),
                   let fn = ctx.objectForKeyedSubscript("penpalEval"),

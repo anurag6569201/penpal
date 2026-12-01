@@ -49,8 +49,12 @@ enum MathCorrectionTrainer {
                 if trainable.contains(ch) {
                     mapped = ch
                 } else {
-                    let lower = Character(ch.lowercased())
-                    mapped = trainable.contains(lower) ? lower : nil
+                    let lowered = ch.lowercased()
+                    if lowered.count == 1, let lower = lowered.first, trainable.contains(lower) {
+                        mapped = lower
+                    } else {
+                        mapped = nil
+                    }
                 }
             }
             guard let mapped else { return nil }

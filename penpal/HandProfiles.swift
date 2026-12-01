@@ -110,7 +110,8 @@ final class HandProfiles: ObservableObject {
 
     @discardableResult
     func addProfile(named name: String) -> Profile {
-        let profile = Profile(name: name.isEmpty ? "Hand \(profiles.count + 1)" : name)
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = Profile(name: trimmed.isEmpty ? "Hand \(profiles.count + 1)" : trimmed)
         profiles.append(profile)
         persist()
         return profile
@@ -151,6 +152,9 @@ final class HandProfiles: ObservableObject {
     /// Switches hands and tells every store to reload from the new directory.
     func activate(_ id: UUID) {
         guard id != activeID, profiles.contains(where: { $0.id == id }) else { return }
+        // Flush any pending writes to the outgoing hand's directory BEFORE
+        // changing `activeKey` so no calibration sample is lost or misrouted.
+        PersonalFontStore.shared.flushAllStores()
         activeID = id
         UserDefaults.standard.set(id.uuidString, forKey: activeKey)
         persist()
@@ -158,9 +162,10 @@ final class HandProfiles: ObservableObject {
     }
 
     func rename(_ id: UUID, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let index = profiles.firstIndex(where: { $0.id == id }),
-              !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        profiles[index].name = name
+              !trimmed.isEmpty else { return }
+        profiles[index].name = trimmed
         persist()
     }
 
@@ -169,6 +174,9 @@ final class HandProfiles: ObservableObject {
     func delete(_ id: UUID) {
         guard profiles.count > 1,
               let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        if activeID == id {
+            PersonalFontStore.shared.cancelPendingSaves()
+        }
         let removed = profiles.remove(at: index)
         try? FileManager.default.removeItem(at: Self.directory(for: removed.id))
         if activeID == removed.id, let next = profiles.first {

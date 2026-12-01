@@ -425,6 +425,15 @@ final class StyleRL {
         return active
     }
 
+    /// Cleanly discard an aborted episode (e.g. clipped page) without scoring.
+    func endEpisode(aborted: Bool) {
+        guard aborted else { return }
+        episodeKeys = []
+        pickCache = [:]
+        lastEpsilon = nil
+        active = policy
+    }
+
     /// Score the ink we just synthesized and climb the policy.
     func endEpisode(strokes: [InkStroke], xHeight: CGFloat, letterCount: Int) {
         let f = HandFeatures.extract(from: strokes, xHeight: xHeight, letterCount: max(1, letterCount))
@@ -546,6 +555,24 @@ final class StyleRL {
     // MARK: Persistence
 
     private let saver = DebouncedSaver()
+
+    func flush() { saver.flushSync() }
+    func cancelPendingSave() { saver.cancel() }
+
+    func reloadForActiveHand(fallbackSamples: [(PersonalGlyph, Int)]) {
+        saver.cancel()
+        policy = StylePolicy()
+        active = StylePolicy()
+        arms = [:]
+        mean = Array(repeating: 0, count: HandFeatures.dim)
+        m2 = Array(repeating: 0, count: HandFeatures.dim)
+        n = 0
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            load()
+        } else if !fallbackSamples.isEmpty {
+            rebuild(samples: fallbackSamples)
+        }
+    }
 
     private func save() {
         let payload = Persist(policy: policy, mean: mean, m2: m2, n: n, arms: arms)

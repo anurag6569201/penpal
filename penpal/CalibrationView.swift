@@ -325,6 +325,7 @@ struct CalibrationView: View {
     @State private var showTips = false
     @State private var showTargetPicker = false
     @State private var trainMode: TrainMode = .letters
+    @State private var autoAdvanceTask: Task<Void, Never>?
 
     @State private var extraChars: [Character] =
         Array(UserDefaults.standard.string(forKey: "penpal.extraChars") ?? "")
@@ -597,7 +598,11 @@ struct CalibrationView: View {
             sampleStrip
 
             HStack(spacing: 10) {
-                Button("Clear") { proxy.clear() }
+                Button("Clear") {
+                    autoAdvanceTask?.cancel()
+                    justSavedFlash = false
+                    proxy.clear()
+                }
                     .buttonStyle(.bordered)
                 Button {
                     saveCurrent()
@@ -778,6 +783,7 @@ struct CalibrationView: View {
     // MARK: - Actions
 
     private func selectTarget(_ t: String) {
+        autoAdvanceTask?.cancel()
         selectedTarget = t
         proxy.clear()
         justSavedFlash = false
@@ -961,13 +967,21 @@ struct CalibrationView: View {
         // Linger so the sample strip fills and you can ✕ a bad capture.
         // Advice messages stay longer so they can actually be read.
         let linger = saveIsWarning ? 1.8 : (autoAdvance ? 1.1 : 0.6)
-        DispatchQueue.main.asyncAfter(deadline: .now() + linger) {
+        let savedTarget = selectedTarget
+        autoAdvanceTask?.cancel()
+        autoAdvanceTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(linger))
+            guard !Task.isCancelled else { return }
             withAnimation { justSavedFlash = false }
-            if saved { advanceAfterSave() }
+            // Never clobber a sample the user already started drawing or a manual target switch.
+            if saved, selectedTarget == savedTarget, proxy.strokes.isEmpty {
+                advanceAfterSave()
+            }
         }
     }
 
     private func deleteVariant(at index: Int) {
+        autoAdvanceTask?.cancel()
         if isWordTarget {
             PersonalFontStore.shared.removeVariant(forWord: selectedTarget, at: index)
         } else if let ch = selectedTarget.first {

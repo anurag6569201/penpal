@@ -9,6 +9,12 @@ import SwiftUI
 
 @main
 struct penpalApp: App {
+    init() {
+        // Ensure per-hand profile directory migration runs at launch, before
+        // any calibration sample is saved.
+        _ = HandProfiles.shared
+    }
+
     var body: some Scene {
         WindowGroup {
             WorkspaceRootView()
@@ -18,7 +24,7 @@ struct penpalApp: App {
 }
 
 /// Penpal is one living surface, not a notebook browser. NotesStore remains the
-/// durable storage engine, but the product always opens the same workspace and
+/// durable storage engine, but the product always opens a valid workspace and
 /// teaches everything else in context through the interactive tour.
 private struct WorkspaceRootView: View {
     @AppStorage("penpal.workspace.didOfferTour.v1") private var didOfferTour = false
@@ -30,7 +36,11 @@ private struct WorkspaceRootView: View {
         .task {
             await store.waitUntilLoaded()
             guard !Task.isCancelled else { return }
-            store.openWorkspace()
+            if let current = store.selectedNote, !current.isDeleted {
+                // Keep the user's persisted active page selection across relaunches.
+            } else {
+                store.openWorkspace()
+            }
 
             if ProcessInfo.processInfo.arguments.contains("-startTour") {
                 tour.start(fromBeginning: true)

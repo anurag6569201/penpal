@@ -25,7 +25,8 @@ struct AdaptiveWritingStyle {
 
         var slopes: [CGFloat] = []
         for stroke in visible {
-            let points = stroke.path.map(\.location)
+            let tx = stroke.transform
+            let points = stroke.path.map { $0.location.applying(tx) }
             guard points.count >= 5 else { continue }
             for i in 1..<points.count {
                 let dx = points[i].x - points[i - 1].x

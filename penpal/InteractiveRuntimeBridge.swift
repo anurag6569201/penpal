@@ -56,7 +56,11 @@ enum InteractiveRuntimeBridge {
               return granted;
             },
             restart() {
-              window.location.reload();
+              try {
+                window.webkit.messageHandlers.penpalRuntime.postMessage({
+                  type: 'restart'
+                });
+              } catch (_) {}
             }
           };
           Object.defineProperty(window, 'penpal', {
@@ -65,50 +69,145 @@ enum InteractiveRuntimeBridge {
             writable: false
           });
 
+          const lockMethod = (target, name, fn) => {
+            if (!target) return;
+            try {
+              Object.defineProperty(target, name, {
+                value: fn,
+                configurable: false,
+                writable: false
+              });
+            } catch (_) {
+              try { target[name] = fn; } catch (_) {}
+            }
+          };
+
           try {
             const media = navigator.mediaDevices;
-            const originalGetUserMedia = media && media.getUserMedia
-              ? media.getUserMedia.bind(media) : null;
-            if (originalGetUserMedia) {
-              media.getUserMedia = async constraints => {
+            const mediaProto = (typeof MediaDevices !== 'undefined' && MediaDevices.prototype) || null;
+            const rawGetUserMedia = (mediaProto && mediaProto.getUserMedia)
+              || (media && media.getUserMedia) || null;
+            if (rawGetUserMedia) {
+              const wrappedGetUserMedia = async function(constraints) {
                 if (constraints && constraints.video) {
                   await runtime.requestCapability('camera', 'Use video in this block');
                 }
                 if (constraints && constraints.audio) {
                   await runtime.requestCapability('microphone', 'Use audio in this block');
                 }
-                return originalGetUserMedia(constraints);
+                return rawGetUserMedia.call(this || media, constraints);
               };
+              if (mediaProto) lockMethod(mediaProto, 'getUserMedia', wrappedGetUserMedia);
+              if (media) lockMethod(media, 'getUserMedia', wrappedGetUserMedia.bind(media));
             }
           } catch (_) {}
 
           try {
             const clipboard = navigator.clipboard;
-            if (clipboard && clipboard.readText) {
-              const readText = clipboard.readText.bind(clipboard);
-              clipboard.readText = async () => {
+            const clipProto = (typeof Clipboard !== 'undefined' && Clipboard.prototype) || null;
+            const rawReadText = (clipProto && clipProto.readText)
+              || (clipboard && clipboard.readText) || null;
+            if (rawReadText) {
+              const wrappedReadText = async function() {
                 await runtime.requestCapability('clipboard.read', 'Read clipboard text');
-                return readText();
+                return rawReadText.call(this || clipboard);
               };
+              if (clipProto) lockMethod(clipProto, 'readText', wrappedReadText);
+              if (clipboard) lockMethod(clipboard, 'readText', wrappedReadText.bind(clipboard));
             }
-            if (clipboard && clipboard.writeText) {
-              const writeText = clipboard.writeText.bind(clipboard);
-              clipboard.writeText = async value => {
-                await runtime.requestCapability('clipboard.write', 'Copy text from this block');
-                return writeText(value);
+            const rawRead = (clipProto && clipProto.read)
+              || (clipboard && clipboard.read) || null;
+            if (rawRead) {
+              const wrappedRead = async function() {
+                await runtime.requestCapability('clipboard.read', 'Read clipboard data');
+                return rawRead.call(this || clipboard);
               };
+              if (clipProto) lockMethod(clipProto, 'read', wrappedRead);
+              if (clipboard) lockMethod(clipboard, 'read', wrappedRead.bind(clipboard));
+            }
+            const rawWriteText = (clipProto && clipProto.writeText)
+              || (clipboard && clipboard.writeText) || null;
+            if (rawWriteText) {
+              const wrappedWriteText = async function(value) {
+                await runtime.requestCapability('clipboard.write', 'Copy text from this block');
+                return rawWriteText.call(this || clipboard, value);
+              };
+              if (clipProto) lockMethod(clipProto, 'writeText', wrappedWriteText);
+              if (clipboard) lockMethod(clipboard, 'writeText', wrappedWriteText.bind(clipboard));
+            }
+            const rawWrite = (clipProto && clipProto.write)
+              || (clipboard && clipboard.write) || null;
+            if (rawWrite) {
+              const wrappedWrite = async function(data) {
+                await runtime.requestCapability('clipboard.write', 'Copy data from this block');
+                return rawWrite.call(this || clipboard, data);
+              };
+              if (clipProto) lockMethod(clipProto, 'write', wrappedWrite);
+              if (clipboard) lockMethod(clipboard, 'write', wrappedWrite.bind(clipboard));
             }
           } catch (_) {}
 
           try {
             const geo = navigator.geolocation;
-            if (geo && geo.getCurrentPosition) {
-              const getPosition = geo.getCurrentPosition.bind(geo);
-              geo.getCurrentPosition = (success, failure, options) => {
+            const geoProto = (typeof Geolocation !== 'undefined' && Geolocation.prototype) || null;
+            const rawGetPosition = (geoProto && geoProto.getCurrentPosition)
+              || (geo && geo.getCurrentPosition) || null;
+            if (rawGetPosition) {
+              const wrappedGetPosition = function(success, failure, options) {
+                const receiver = this || geo;
                 runtime.requestCapability('location', 'Use location in this block')
-                  .then(() => getPosition(success, failure, options))
+                  .then(() => rawGetPosition.call(receiver, success, failure, options))
                   .catch(error => { if (failure) failure(error); });
               };
+              if (geoProto) lockMethod(geoProto, 'getCurrentPosition', wrappedGetPosition);
+              if (geo) lockMethod(geo, 'getCurrentPosition', wrappedGetPosition.bind(geo));
+            }
+            const rawWatchPosition = (geoProto && geoProto.watchPosition)
+              || (geo && geo.watchPosition) || null;
+            const rawClearWatch = (geoProto && geoProto.clearWatch)
+              || (geo && geo.clearWatch) || null;
+            if (rawWatchPosition) {
+              let syntheticWatchID = -1;
+              const cancelledWatches = new Set();
+              const activeWatches = new Map();
+              const wrappedWatchPosition = function(success, failure, options) {
+                const receiver = this || geo;
+                const token = syntheticWatchID--;
+                runtime.requestCapability('location', 'Use location in this block')
+                  .then(() => {
+                    if (cancelledWatches.has(token)) {
+                      cancelledWatches.delete(token);
+                      return;
+                    }
+                    const realID = rawWatchPosition.call(receiver, success, failure, options);
+                    activeWatches.set(token, realID);
+                  })
+                  .catch(error => {
+                    cancelledWatches.delete(token);
+                    if (failure) failure(error);
+                  });
+                return token;
+              };
+              const wrappedClearWatch = function(id) {
+                const receiver = this || geo;
+                if (activeWatches.has(id)) {
+                  const realID = activeWatches.get(id);
+                  activeWatches.delete(id);
+                  if (rawClearWatch) rawClearWatch.call(receiver, realID);
+                } else if (typeof id === 'number' && id < 0) {
+                  cancelledWatches.add(id);
+                } else if (rawClearWatch) {
+                  rawClearWatch.call(receiver, id);
+                }
+              };
+              if (geoProto) {
+                lockMethod(geoProto, 'watchPosition', wrappedWatchPosition);
+                lockMethod(geoProto, 'clearWatch', wrappedClearWatch);
+              }
+              if (geo) {
+                lockMethod(geo, 'watchPosition', wrappedWatchPosition.bind(geo));
+                lockMethod(geo, 'clearWatch', wrappedClearWatch.bind(geo));
+              }
             }
           } catch (_) {}
 

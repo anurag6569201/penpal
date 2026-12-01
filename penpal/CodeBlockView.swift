@@ -212,6 +212,8 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
           .pp-add { background: rgba(139,143,217,0.18); color: #b9bbff; }
         }
         @media (prefers-color-scheme: dark) {
+          .pp-input { background: rgba(255,255,255,0.08); color: #e9e9f0;
+            border-color: rgba(255,255,255,0.16); }
           .pp-textarea { background: rgba(255,255,255,0.06); color: #e9e9f0;
             border-color: rgba(255,255,255,0.14); }
           .pp-slider { color: #b7b7c2; }
@@ -390,13 +392,16 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
             let head = table.tHead;
             if (head) {
               const old = head.rows[0];
-              const replacement = document.createElement('tr');
-              Array.from(old.cells).forEach(cell => {
-                const next = document.createElement('td');
-                next.innerHTML = cell.innerHTML;
-                replacement.appendChild(next);
-              });
-              table.tBodies[0].insertBefore(replacement, table.tBodies[0].firstChild);
+              if (old) {
+                const replacement = document.createElement('tr');
+                Array.from(old.cells).forEach(cell => {
+                  const next = document.createElement('td');
+                  next.innerHTML = cell.innerHTML;
+                  replacement.appendChild(next);
+                });
+                const body = table.tBodies[0] || table.createTBody();
+                body.insertBefore(replacement, body.firstChild);
+              }
               head.remove();
             } else {
               const body = table.tBodies[0];
@@ -534,9 +539,11 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
         if (color === 'transparent') {
           target.style.background = '';
           target.style.borderRadius = '';
+          target.style.color = '';
         } else {
           target.style.background = color;
           target.style.borderRadius = '12px';
+          target.style.color = '#252530';
         }
         immediateCommit();
       };
@@ -769,8 +776,12 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
         const linkInput = bar.querySelector('[data-pp-link-input]');
         const linkApply = bar.querySelector('[data-pp-link-apply]');
         if (linkApply) linkApply.addEventListener('click', () => {
-          const url = ((linkInput && linkInput.value) || '').trim();
-          if (url) exec('createLink', url);
+          let raw = ((linkInput && linkInput.value) || '').trim();
+          const cleaned = raw.replace(/[\\s\\x00-\\x1f]+/g, '');
+          if (cleaned && !/^(?:javascript|data|vbscript|file):/i.test(cleaned)) {
+            if (!/^(?:https?:|mailto:)/i.test(raw)) raw = 'https://' + raw;
+            exec('createLink', raw);
+          }
           if (linkInput) linkInput.value = '';
           closePops();
         });
@@ -961,9 +972,26 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
         );
         const closePops = wireChrome(bar);
         swatchesInto(bar.querySelector('[data-fore]'), cellFore,
-                     c => applyCell(cell => cell.style.color = c === 'transparent' ? '' : c), closePops);
+                     c => applyCell(cell => {
+                       cell.style.color = c === 'transparent' ? '' : c;
+                       cell.dataset.ppAutoColor = '';
+                     }), closePops);
         swatchesInto(bar.querySelector('[data-fill]'), cellFill,
-                     c => applyCell(cell => cell.style.background = c === 'transparent' ? '' : c), closePops);
+                     c => applyCell(cell => {
+                       if (c === 'transparent') {
+                         cell.style.background = '';
+                         if (cell.dataset.ppAutoColor === '1') {
+                           cell.style.color = '';
+                           cell.dataset.ppAutoColor = '';
+                         }
+                       } else {
+                         cell.style.background = c;
+                         if (!cell.style.color) {
+                           cell.style.color = '#252530';
+                           cell.dataset.ppAutoColor = '1';
+                         }
+                       }
+                     }), closePops);
         bar.addEventListener('click', event => {
           const cmd = event.target.closest('[data-pp-cmd]');
           if (cmd) { window.penpalBlockCommand(cmd.getAttribute('data-pp-cmd')); return; }
@@ -1046,7 +1074,9 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
         pre.style.display = 'none';
         const go = () => {
           try {
-            window.mermaid.initialize({ startOnLoad: false, theme: mermaidTheme });
+            const isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+            const effectiveTheme = (mermaidTheme === 'neutral' && isDark) ? 'dark' : mermaidTheme;
+            window.mermaid.initialize({ startOnLoad: false, theme: effectiveTheme });
             window.mermaid.render('ppm' + Date.now(), mermaidSource)
               .then(res => { view.innerHTML = res.svg; })
               .catch(() => { view.textContent = 'Diagram error — check the source.'; });
@@ -1417,10 +1447,14 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
     var onRepairNeeded: ((CodeBlockView, [InteractiveRuntimeDiagnostic]) -> Void)?
     private var lastRuntimeHeartbeat = Date()
     private var runtimePromptCount = 0
+    private var pendingPermissionRequests: [String: [String]] = [:]
     private var runtimeDiagnostics: [InteractiveRuntimeDiagnostic] = []
     private var repairDebounce: DispatchWorkItem?
     private var repairInFlight = false
     private var runtimeWatchdog: Timer?
+    private var watchdogProbeTimeout: DispatchWorkItem?
+    private var watchdogProbeInFlight = false
+    private var activeAppObserver: NSObjectProtocol?
     private var repairRollbackBlock: CodeBlock?
     private var repairStabilityCheck: DispatchWorkItem?
 
@@ -1549,9 +1583,13 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     deinit {
+        if let activeAppObserver {
+            NotificationCenter.default.removeObserver(activeAppObserver)
+        }
         repairDebounce?.cancel()
         repairStabilityCheck?.cancel()
         repairStatusHide?.cancel()
+        watchdogProbeTimeout?.cancel()
         runtimeWatchdog?.invalidate()
         webView.configuration.userContentController
             .removeScriptMessageHandler(forName: "penpalBlockChanged")
@@ -1576,13 +1614,22 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
         webView.clipsToBounds = true
         webView.layer.cornerRadius = 6
         webView.layer.cornerCurve = .continuous
-        // Let a programmatic focus (from a single tap that wakes the block)
-        // raise the keyboard, instead of demanding a second, "real" tap.
-        Self.allowKeyboardWithoutUserInteraction()
         #if DEBUG
         if #available(iOS 16.4, *) { webView.isInspectable = true }
         #endif
         addSubview(webView)
+
+        activeAppObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.lastRuntimeHeartbeat = .now
+                self?.watchdogProbeTimeout?.cancel()
+                self?.watchdogProbeInFlight = false
+            }
+        }
 
         repairStatusPill.backgroundColor = UIColor(Pen.paperRaised)
             .withAlphaComponent(0.96)
@@ -1707,30 +1754,45 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        guard isGeneratedInteractive else {
-            decisionHandler(.allow)
-            return
-        }
-        guard let url = navigationAction.request.url else {
+        guard let url = navigationAction.request.url,
+              let scheme = url.scheme?.lowercased() else {
             decisionHandler(.cancel)
             return
         }
-        if url.scheme == "about" {
+        if scheme == "about" || scheme == "blob" || scheme == "data" {
             decisionHandler(.allow)
             return
         }
         if let allowed = resolvedContentBaseURL,
-           url.scheme == allowed.scheme,
-           url.host == allowed.host {
+           scheme == allowed.scheme?.lowercased(),
+           url.host?.lowercased() == allowed.host?.lowercased() {
             decisionHandler(.allow)
             return
         }
+        if isGeneratedInteractive {
+            if navigationAction.targetFrame?.isMainFrame == false,
+               scheme == "https",
+               let host = url.host?.lowercased(),
+               runtimeDomains.contains(host) {
+                decisionHandler(.allow)
+                return
+            }
+            decisionHandler(.cancel)
+            return
+        }
+        // Non-interactive blocks allow public embeds inside subframes (e.g. YouTube)
+        // while opening user-activated external links in Safari instead of replacing
+        // the block's own DOM (which editingBridgeJavaScript would serialize back).
         if navigationAction.targetFrame?.isMainFrame == false,
-           url.scheme == "https",
+           (scheme == "https" || scheme == "http"),
            let host = url.host,
-           runtimeDomains.contains(host.lowercased()) {
+           InteractiveRuntimePolicy.normalizePublicHost(host) != nil {
             decisionHandler(.allow)
             return
+        }
+        if navigationAction.navigationType == .linkActivated,
+           (scheme == "https" || scheme == "http") {
+            UIApplication.shared.open(url)
         }
         decisionHandler(.cancel)
     }
@@ -1741,10 +1803,13 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        guard !isGeneratedInteractive else { return nil }
-        if navigationAction.targetFrame == nil {
-            webView.load(navigationAction.request)
+        guard !isGeneratedInteractive,
+              let url = navigationAction.request.url,
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http") else {
+            return nil
         }
+        UIApplication.shared.open(url)
         return nil
     }
 
@@ -1773,30 +1838,6 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
         }
         decisionHandler(permitted ? .grant : .deny)
     }
-
-    /// WKWebView won't raise the keyboard for a *programmatic* focus unless it
-    /// believes the user is interacting — which breaks our single-tap inline
-    /// edit (the tap that wakes a block can't reach the web content, so we
-    /// focus in code). This flips WebKit's private `WKContentView` focus hook
-    /// to always report interaction. It runs once and fails soft: if the
-    /// selector ever disappears, editing simply falls back to a second tap.
-    private static let allowKeyboard: Void = {
-        guard let cls = NSClassFromString("WKContentView") else { return }
-        let sel = NSSelectorFromString(
-            "_elementDidFocus:userIsInteracting:blurPreviousNode:activityStateChanges:userObject:")
-        guard let method = class_getInstanceMethod(cls, sel) else { return }
-        typealias Orig = @convention(c)
-            (AnyObject, Selector, UnsafeRawPointer, Bool, Bool, Bool, AnyObject?) -> Void
-        let original = unsafeBitCast(method_getImplementation(method), to: Orig.self)
-        let block: @convention(block)
-            (AnyObject, UnsafeRawPointer, Bool, Bool, Bool, AnyObject?) -> Void = {
-                me, node, _, blur, changes, userObject in
-                original(me, sel, node, true, blur, changes, userObject)
-            }
-        method_setImplementation(method, imp_implementationWithBlock(block))
-    }()
-
-    private static func allowKeyboardWithoutUserInteraction() { _ = allowKeyboard }
 
     @objc private func handleFingerGuard(_ g: UILongPressGestureRecognizer) {
         switch g.state {
@@ -1952,6 +1993,7 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame else { return }
         if message.name == "penpalRuntime" {
             handleRuntimeMessage(message)
             return
@@ -1986,6 +2028,13 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
               let type = body["type"] as? String else { return }
         if type == "heartbeat" {
             lastRuntimeHeartbeat = .now
+            watchdogProbeTimeout?.cancel()
+            watchdogProbeInFlight = false
+            return
+        }
+        if type == "restart" {
+            lastRuntimeHeartbeat = .now
+            reload()
             return
         }
         if type == "diagnostic" {
@@ -2048,6 +2097,10 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
             resolveRuntimeRequest(requestID, granted: false)
             return
         }
+        if pendingPermissionRequests[target.key] != nil {
+            pendingPermissionRequests[target.key, default: []].append(requestID)
+            return
+        }
         guard runtimePromptCount < 8 else {
             resolveRuntimeRequest(
                 requestID,
@@ -2061,12 +2114,15 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
             return
         }
         runtimePromptCount += 1
+        pendingPermissionRequests[target.key] = [requestID]
         onPermissionRequest(prompt) { [weak self] decision in
             guard let self else { return }
+            let queuedIDs = self.pendingPermissionRequests.removeValue(forKey: target.key) ?? [requestID]
             switch decision {
             case .allowOnce:
                 InteractiveRuntimeStorage.allowOnce(target, for: self.block.id)
             case .alwaysAllow:
+                InteractiveRuntimeStorage.allowOnce(target, for: self.block.id)
                 var runtime = self.block.runtime ?? InteractiveRuntimeMetadata()
                 switch target {
                 case .domain(let host, _):
@@ -2083,7 +2139,9 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
             }
             let granted = decision != .deny
             if granted { self.refreshRuntimeBridge() }
-            self.resolveRuntimeRequest(requestID, granted: granted)
+            for id in queuedIDs {
+                self.resolveRuntimeRequest(id, granted: granted)
+            }
             if granted, case .domain = target {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                     self.reload()
@@ -2230,17 +2288,37 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
             guard let self,
                   self.window != nil,
                   UIApplication.shared.applicationState == .active,
-                  Date().timeIntervalSince(self.lastRuntimeHeartbeat) > 10 else {
+                  !self.watchdogProbeInFlight,
+                  Date().timeIntervalSince(self.lastRuntimeHeartbeat) > 14 else {
                 return
             }
-            self.lastRuntimeHeartbeat = .now
-            self.enqueueRuntimeDiagnostic(InteractiveRuntimeDiagnostic(
-                kind: "unresponsive",
-                message: "The JavaScript event loop stopped responding.",
-                source: nil,
-                line: nil,
-                column: nil
-            ))
+            // WebKit throttles `setInterval` inside off-screen or recently
+            // backgrounded views. Probe the JS loop directly before declaring
+            // it hung so timer throttling never triggers a false AI repair.
+            self.watchdogProbeInFlight = true
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, self.watchdogProbeInFlight else { return }
+                self.watchdogProbeInFlight = false
+                guard self.window != nil,
+                      UIApplication.shared.applicationState == .active else { return }
+                self.lastRuntimeHeartbeat = .now
+                self.enqueueRuntimeDiagnostic(InteractiveRuntimeDiagnostic(
+                    kind: "unresponsive",
+                    message: "The JavaScript event loop stopped responding.",
+                    source: nil,
+                    line: nil,
+                    column: nil
+                ))
+            }
+            self.watchdogProbeTimeout?.cancel()
+            self.watchdogProbeTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: timeout)
+            self.webView.evaluateJavaScript("1") { [weak self] _, _ in
+                guard let self else { return }
+                self.watchdogProbeTimeout?.cancel()
+                self.watchdogProbeInFlight = false
+                self.lastRuntimeHeartbeat = .now
+            }
         }
     }
 
@@ -2262,12 +2340,19 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
         repairDebounce?.cancel()
         repairStabilityCheck?.cancel()
         runtimeDiagnostics = []
-        repairInFlight = false
+        repairInFlight = willRetry
         showRepairStatus(
             willRetry ? "Repair failed — retrying…" : "Repair failed",
             spinning: willRetry,
             hideAfter: willRetry ? nil : 5
         )
+    }
+
+    func incrementRepairAttemptCount() {
+        var runtime = block.runtime ?? InteractiveRuntimeMetadata()
+        runtime.repairAttempts = runtime.completedRepairAttempts + 1
+        block.runtime = runtime
+        onChange?(block)
     }
 
     private func resolveRuntimeRequest(
@@ -2460,14 +2545,25 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
             bringSubviewToFront(repairStatusPill)
         }
 
-        // Size the toolbar to its content so the buttons never clip.
+        // Size the toolbar to its content so the buttons never clip, and keep
+        // it inside the visible page when the block sits near the top or edges.
         let fit = toolbar.systemLayoutSizeFitting(
             UIView.layoutFittingCompressedSize,
             withHorizontalFittingPriority: .fittingSizeLevel,
             verticalFittingPriority: .fittingSizeLevel)
         let tw = max(fit.width, 72)
         let th = max(fit.height, 32)
-        toolbar.frame = CGRect(x: 0, y: -(th + 8), width: tw, height: th)
+        var tx: CGFloat = 0
+        if let sv = superview, sv.bounds.width > 0 {
+            let minX = 8 - frame.minX
+            let maxX = max(minX, sv.bounds.width - 8 - tw - frame.minX)
+            tx = min(max(0, minX), maxX)
+        }
+        let ty = (frame.minY < th + 12) ? 8 : -(th + 8)
+        toolbar.frame = CGRect(x: tx, y: ty, width: tw, height: th)
+        if !toolbar.isHidden {
+            bringSubviewToFront(toolbar)
+        }
     }
 
     // MARK: Gestures
@@ -2478,8 +2574,14 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
         var f = frame
         f.origin.x += t.x
         f.origin.y = max(0, f.origin.y + t.y)
-        f.origin.x = max(0, f.origin.x)
+        if let sv = superview, sv.bounds.width > 0 {
+            let maxX = max(0, sv.bounds.width - f.size.width)
+            f.origin.x = min(max(0, f.origin.x), maxX)
+        } else {
+            f.origin.x = max(0, f.origin.x)
+        }
         frame = f
+        setNeedsLayout()
         g.setTranslation(.zero, in: superview)
         if g.state == .ended || g.state == .cancelled { commitGeometry() }
     }
@@ -2487,31 +2589,26 @@ final class CodeBlockView: UIView, UIGestureRecognizerDelegate, WKNavigationDele
     @objc private func handleResize(_ g: UIPanGestureRecognizer) {
         guard isEditing, let corner = g.view?.tag else { return }
         let t = g.translation(in: superview)
+        let startMaxX = frame.maxX
+        let startMaxY = frame.maxY
+        let maxPageWidth = (superview?.bounds.width ?? 0) > 0
+            ? superview!.bounds.width : .greatestFiniteMagnitude
         var f = frame
-        switch corner {
-        case 0: // top-left
-            f.origin.x += t.x; f.origin.y += t.y
-            f.size.width -= t.x; f.size.height -= t.y
-        case 1: // top-right
-            f.origin.y += t.y
-            f.size.width += t.x; f.size.height -= t.y
-        case 2: // bottom-left
-            f.origin.x += t.x
-            f.size.width -= t.x; f.size.height += t.y
-        default: // bottom-right
-            f.size.width += t.x; f.size.height += t.y
+        if corner == 0 || corner == 2 {
+            let newMinX = min(max(0, frame.minX + t.x), startMaxX - minSize.width)
+            f.origin.x = newMinX
+            f.size.width = startMaxX - newMinX
+        } else {
+            let maxWidth = max(minSize.width, maxPageWidth - frame.minX)
+            f.size.width = min(max(minSize.width, frame.width + t.x), maxWidth)
         }
-        // Enforce a minimum without letting the anchored edge drift.
-        if f.size.width < minSize.width {
-            if corner == 0 || corner == 2 { f.origin.x = frame.maxX - minSize.width }
-            f.size.width = minSize.width
+        if corner == 0 || corner == 1 {
+            let newMinY = min(max(0, frame.minY + t.y), startMaxY - minSize.height)
+            f.origin.y = newMinY
+            f.size.height = startMaxY - newMinY
+        } else {
+            f.size.height = max(minSize.height, frame.height + t.y)
         }
-        if f.size.height < minSize.height {
-            if corner == 0 || corner == 1 { f.origin.y = frame.maxY - minSize.height }
-            f.size.height = minSize.height
-        }
-        f.origin.x = max(0, f.origin.x)
-        f.origin.y = max(0, f.origin.y)
         frame = f
         setNeedsLayout()
         g.setTranslation(.zero, in: superview)
@@ -2640,12 +2737,38 @@ private struct BlockPreview: UIViewRepresentable {
     let html: String
 
     func makeCoordinator() -> Coordinator { Coordinator() }
-    final class Coordinator { var lastHTML = "" }
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastHTML = ""
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url,
+                  let scheme = url.scheme?.lowercased() else {
+                decisionHandler(.cancel)
+                return
+            }
+            if scheme == "about" || scheme == "data" || scheme == "blob" {
+                decisionHandler(.allow)
+                return
+            }
+            if let base = CodeBlockView.contentBaseURL,
+               scheme == base.scheme?.lowercased(),
+               url.host?.lowercased() == base.host?.lowercased() {
+                decisionHandler(.allow)
+                return
+            }
+            decisionHandler(.cancel)
+        }
+    }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = context.coordinator
         web.isOpaque = false
         web.backgroundColor = .clear
         web.scrollView.backgroundColor = .clear

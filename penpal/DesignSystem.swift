@@ -202,13 +202,14 @@ struct RuledPaperBackground: View {
             ZStack(alignment: .topLeading) {
                 Pen.paper
                 Canvas { context, size in
-                    var y = lineGap * 2
+                    let step = (lineGap.isFinite && lineGap >= 4) ? lineGap : 34
+                    var y = step * 2
                     while y < size.height {
                         var path = Path()
                         path.move(to: CGPoint(x: 0, y: y))
                         path.addLine(to: CGPoint(x: size.width, y: y))
                         context.stroke(path, with: .color(Pen.rule), lineWidth: 1)
-                        y += lineGap
+                        y += step
                     }
                     // The classic margin line.
                     var margin = Path()

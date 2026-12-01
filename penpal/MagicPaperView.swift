@@ -400,10 +400,16 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         canvas.layer.addSublayer(shapeHoldLayer)
 
         // PEN-12 — anything the outbox eventually delivers still gets written
-        // on the page, exactly as if it had arrived first time.
-        Outbox.shared.onReply = { [weak self] _, reply in
+        // on the page, exactly as if it had arrived first time, provided the
+        // note it belonged to is still the selected note.
+        Outbox.shared.onReply = { [weak self] item, reply in
             guard let self else { return }
             self.onStatus?("")
+            if let itemNoteID = item.noteID,
+               let currentID = NotesStore.shared.selectedNoteID,
+               itemNoteID != currentID {
+                return
+            }
             self.writeReplyText(reply)
         }
         Outbox.shared.onGaveUp = { [weak self] item in
@@ -676,8 +682,11 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         brainBusy = false
         onThinkingChange?(false)
         onWritingStateChange?(false)
+        onWorkMarked = nil
         actionSnapshot = nil
         actionName = nil
+        writingCompletionQueue.removeAll()
+        canvas.undoManager?.removeAllActions()
         renderer.cancelWriting()
         renderer.endAnalyzing()
         renderer.cancelMarking()
@@ -785,9 +794,45 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         canvas.isUserInteractionEnabled = enabled
     }
 
+    func teardown() {
+        loadGeneration += 1
+        idleTimer?.invalidate()
+        idleTimer = nil
+        holdTimer?.invalidate()
+        holdTimer = nil
+        holdSnapExpiryWork?.cancel()
+        holdSnapExpiryWork = nil
+        readingBannerTask?.cancel()
+        readingBannerTask = nil
+        pendingBake = nil
+        pendingBoxStrokes = nil
+        actionSnapshot = nil
+        actionName = nil
+        writingCompletionQueue.removeAll()
+        onWorkMarked = nil
+        renderer.cancelWriting()
+        renderer.endAnalyzing()
+        renderer.cancelMarking()
+        renderer.clearAnswerGhost()
+        renderer.clearReplyGuide()
+        dismissIntentChip()
+        if isToolPickerInitialized {
+            toolPicker.setVisible(false, forFirstResponder: canvas)
+            toolPicker.removeObserver(canvas)
+            toolPicker.removeObserver(self)
+        }
+        NotificationCenter.default.removeObserver(self)
+        canvas.undoManager?.removeAllActions(withTarget: self)
+        codeBlockViews.forEach { $0.removeFromSuperview() }
+        codeBlockViews.removeAll()
+    }
+
+    private var isToolPickerInitialized = false
+
     // MARK: Native tool picker (the real Apple Notes pen tray)
 
     private lazy var toolPicker: PKToolPicker = {
+        isToolPickerInitialized = true
         let picker = PKToolPicker()
         picker.addObserver(canvas)
         picker.addObserver(self)
@@ -862,6 +907,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
         let actionName = manager.undoActionName.trimmingCharacters(in: .whitespacesAndNewlines)
         manager.undo()
+        lastObservedStrokeCount = canvas.drawing.strokes.count
+        lastReplyStrokeCount = min(lastReplyStrokeCount, canvas.drawing.strokes.count)
         publishUndoRedo()
         onDrawingChange?(canvas.drawing)
         TourEventBus.shared.emit(.undoPerformed)
@@ -892,6 +939,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
         let actionName = manager.redoActionName.trimmingCharacters(in: .whitespacesAndNewlines)
         manager.redo()
+        lastObservedStrokeCount = canvas.drawing.strokes.count
+        lastReplyStrokeCount = min(lastReplyStrokeCount, canvas.drawing.strokes.count)
         publishUndoRedo()
         onDrawingChange?(canvas.drawing)
         if showFeedback {
@@ -913,8 +962,11 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         brainBusy = false
         onThinkingChange?(false)
         onWritingStateChange?(false)
+        onWorkMarked = nil
         actionSnapshot = nil
         actionName = nil
+        writingCompletionQueue.removeAll()
+        canvas.undoManager?.removeAllActions()
         renderer.cancelWriting()
         renderer.endAnalyzing()
         renderer.cancelMarking()
@@ -977,6 +1029,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         let history = store.historyForAPI()
         onThinkingChange?(true)
         onStatus?("")
+        let gen = loadGeneration
 
         Task { @MainActor in
             var lastDraft = ""
@@ -987,6 +1040,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                     mathDetail: settings.mathDetail)
 
                 for try await event in stream {
+                    guard self.loadGeneration == gen else { return }
                     switch event {
                     case .draft(let text):
                         lastDraft = text
@@ -1010,6 +1064,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                         return
                     }
                 }
+                guard self.loadGeneration == gen else { return }
                 // Stream ended without a verdict — never ink an unchecked
                 // draft, but don't silently lose the work either.
                 self.renderer.clearAnswerGhost()
@@ -1018,6 +1073,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                     self.onStatus?("I lost my connection partway through. Ask again and I'll redo it.")
                 }
             } catch {
+                guard self.loadGeneration == gen else { return }
                 self.renderer.clearAnswerGhost()
                 self.onThinkingChange?(false)
                 self.onStatus?(PenpalError.message(for: error))
@@ -1064,9 +1120,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         let content = all.reduce(CGRect.null) { $0.union($1.renderBounds) }
         let top = content.isNull ? rulesTopInset + lineGap
                                  : max(lastReplyBottom, content.maxY) + lineGap
-        let size = min(bounds.width - leftMargin - 40, 360)
+        let size = max(0, min(bounds.width - leftMargin - 40, 360))
         let visibleHeight = max(180, bounds.height - bottomChromeInset - 80)
-        let graphHeight = min(size * 0.75, max(160, visibleHeight * 0.65))
+        let graphHeight = max(0, min(size * 0.75, max(160, visibleHeight * 0.65)))
         let frame = CGRect(x: leftMargin, y: top, width: size, height: graphHeight)
 
         ensureRoom(below: frame.maxY + lineGap * 2)
@@ -1119,7 +1175,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         let content = all.reduce(CGRect.null) { $0.union($1.renderBounds) }
         let top = content.isNull ? rulesTopInset + lineGap
                                  : max(lastReplyBottom, content.maxY) + lineGap
-        let maxWidth = bounds.width - leftMargin - 24
+        let maxWidth = max(0, bounds.width - leftMargin - 24)
         let frame = IllustrationPlotter.drawingFrame(
             origin: CGPoint(x: leftMargin, y: top),
             maxWidth: maxWidth,
@@ -1460,12 +1516,18 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         guard let pending = pendingBake else {
             if renderer.isWriting {
                 renderer.cancelWriting()
+                renderer.widthScale = 1
+                endUndoableAction()
                 onWritingStateChange?(false)
+                flushWritingCompletions()
             }
             return
         }
         pendingBake = nil
         renderer.abandonCurrentWrite()
+        renderer.widthScale = 1
+        beginUndoableAction("Penpal Reply")
+        dissolvePendingBoxIfNeeded()
         if bakedUpTo < pending.strokes.count {
             for stroke in pending.strokes[bakedUpTo...] {
                 if !bakeStroke(stroke, baseWidth: pending.baseWidth,
@@ -1477,8 +1539,10 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
         bakedUpTo = 0
         lastReplyBottom = max(lastReplyBottom, pending.bottomY)
+        endUndoableAction()
         onWritingStateChange?(false)
         publishUndoRedo()
+        flushWritingCompletions()
     }
 
     private static func pkStroke(from stroke: InkStroke,
@@ -2162,14 +2226,27 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
     }
 
+    private static func stripTransientRepairCounters(_ blocks: [CodeBlock]) -> [CodeBlock] {
+        blocks.map { item in
+            var copy = item
+            copy.runtime?.repairAttempts = 0
+            copy.runtime?.lastRepairSummary = nil
+            return copy
+        }
+    }
+
     private func persistCodeBlocks() {
         let blocks = currentCodeBlocks
         guard blocks != persistedBlockSnapshot else { return }
-        let previous = persistedBlockSnapshot
-        canvas.undoManager?.registerUndo(withTarget: self) { target in
-            target.restoreCodeBlocks(previous)
+        let userVisibleChange = Self.stripTransientRepairCounters(blocks)
+            != Self.stripTransientRepairCounters(persistedBlockSnapshot)
+        if userVisibleChange {
+            let previous = persistedBlockSnapshot
+            canvas.undoManager?.registerUndo(withTarget: self) { target in
+                target.restoreCodeBlocks(previous)
+            }
+            canvas.undoManager?.setActionName("Edit Block")
         }
-        canvas.undoManager?.setActionName("Edit Block")
         persistedBlockSnapshot = blocks
         onCodeBlocksChange?(blocks)
         publishUndoRedo()
@@ -2401,6 +2478,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         // seen" marker — clamp it or new ink would never trigger again.
         lastReplyStrokeCount = min(lastReplyStrokeCount, canvasView.drawing.strokes.count)
         idleTimer?.invalidate()
+        if canvasView.undoManager?.isUndoing == true || canvasView.undoManager?.isRedoing == true {
+            return
+        }
         // While Smart Shapes Mode is active, pause idle gesture/OCR scanning so
         // sketching geometry diagrams stays completely calm and uninterrupted.
         guard !smartShapesMode else { return }
@@ -2563,7 +2643,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                     capability: settings.capability,
                     mood: settings.companionMood,
                     customMood: settings.customMoodText,
-                    mathDetail: settings.mathDetail)
+                    mathDetail: settings.mathDetail,
+                    noteID: NotesStore.shared.selectedNoteID,
+                    conversationId: store.conversationId)
                 _ = Outbox.shared.enqueueIfOffline(item, error: error)
                 onStatus?(PenpalError.message(for: error))
             }
@@ -2573,7 +2655,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     /// Render AI (or fallback) reply text using hand or font style.
     func writeReplyText(_ text: String) {
         idleTimer?.invalidate()
-        guard !renderer.isWriting else { return }
+        guard !renderer.isWriting, pendingBake == nil else { return }
         publishForVoiceOver(text, isAnswer: true)   // PEN-32
 
         let originY = max(lastReplyBottom + lineGap * 1.1, rulesTopInset + lineGap)
@@ -2621,6 +2703,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                                                  settings: settings,
                                                  allowSynthesis: false)
         if sequence.clipped {
+            StyleRL.shared.endEpisode(aborted: true)
             InkUnity.shared.endSentence()
             abandonPendingBox()
             addPage()
@@ -2663,8 +2746,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         bakedUpTo = 0
 
         let preRoll = showDetection ? 0.45 : 0.10
+        let gen = loadGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + preRoll) { [weak self] in
-            guard let self else { return }
+            guard let self, self.loadGeneration == gen, self.pendingBake != nil else { return }
             self.renderer.inkColor = self.displayInkColor(for: bakeColor)
             self.beginUndoableAction("Penpal Reply")   // PEN-14
             self.dissolvePendingBoxIfNeeded()
@@ -3768,12 +3852,14 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
         case .interactive:
             guard let html = section.html, !html.isEmpty else { return }
+            let gen = loadGeneration
             let blockID = UUID()
             let runtime = await prepareInteractiveRuntime(
                 blockID: blockID,
                 title: section.title ?? "Interactive",
                 manifest: section.manifest ?? .empty
             )
+            guard loadGeneration == gen else { return }
             insertCodeBlock(html: html,
                             kind: .interactive,
                             preferredHeight: frame.height,
@@ -4088,16 +4174,19 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             return
         }
         onThinkingChange?(true)
-        Task { @MainActor in
+        let blockSnapshot = view.block
+        let apiBaseURL = settings.apiBaseURL
+        Task { @MainActor [weak self, weak view] in
             do {
                 let result = try await PenpalAPI.repairInteractive(
-                    block: view.block,
+                    block: blockSnapshot,
                     diagnostics: diagnostics,
-                    baseURL: self.settings.apiBaseURL
+                    baseURL: apiBaseURL
                 )
-                guard self.codeBlockViews.contains(where: { $0 === view }) else {
-                    view.automaticRepairFailed()
-                    self.onThinkingChange?(false)
+                guard let self, let view,
+                      self.codeBlockViews.contains(where: { $0 === view }) else {
+                    view?.automaticRepairFailed()
+                    self?.onThinkingChange?(false)
                     return
                 }
                 let manifest = result.manifest
@@ -4118,14 +4207,29 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                 self.onThinkingChange?(false)
                 self.publishForVoiceOver("Interactive block repaired", isAnswer: false)
             } catch {
+                guard let self, let view else {
+                    view?.automaticRepairFailed()
+                    self?.onThinkingChange?(false)
+                    return
+                }
                 self.onThinkingChange?(false)
                 let willRetry =
                     view.block.runtime?.completedRepairAttempts ?? 0 < 2
                 view.automaticRepairFailed(willRetry: willRetry)
                 if willRetry {
-                    // Reproduce once so a transient/empty repair response gets
-                    // one final bounded self-healing attempt.
-                    view.reload()
+                    let retryGen = self.loadGeneration
+                    let weakSelf = self
+                    let weakView = view
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak weakSelf, weak weakView] in
+                        guard let self = weakSelf, let view = weakView,
+                              self.loadGeneration == retryGen,
+                              self.codeBlockViews.contains(where: { $0 === view }) else {
+                            weakView?.automaticRepairFailed(willRetry: false)
+                            return
+                        }
+                        view.incrementRepairAttemptCount()
+                        self.repairInteractiveBlock(view, diagnostics: diagnostics)
+                    }
                 } else {
                     let rolledBack = view.rollbackFailedAutomaticRepairs()
                     self.onStatus?(
@@ -4191,8 +4295,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                                   needsReview: needsReview,
                                   showStepsAction: showSteps,
                                   showGraphAction: plottableBody != nil)
+        let chipGen = loadGeneration
         chip.onSolve = { [weak self] edited in
-            guard let self else { return }
+            guard let self, self.loadGeneration == chipGen else { return }
             let learned = shown.isEmpty ? 0 : MathCorrectionTrainer.learn(
                 from: strokes, original: shown, corrected: edited)
             if learned > 0 {
@@ -4216,8 +4321,10 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             self.setReadingBanner(false)
 
             let corrected = edited.trimmingCharacters(in: .whitespacesAndNewlines) != shown
-            let go = {
-                chip.dismissToward(target) {
+            let go = { [weak self] in
+                guard let self, self.loadGeneration == chipGen else { return }
+                chip.dismissToward(target) { [weak self] in
+                    guard let self, self.loadGeneration == chipGen else { return }
                     self.commitCalculation(expression: solveQuery, answer: solved,
                                            placement: placement, sourceStrokes: strokes)
                 }
@@ -4230,7 +4337,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             }
         }
         chip.onSteps = { [weak self] edited in
-            guard let self else { return }
+            guard let self, self.loadGeneration == chipGen else { return }
             self.intentChip = nil
             self.renderer.endAnalyzing()
             self.renderer.clearAnswerGhost()
@@ -4439,12 +4546,18 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         setReadingBanner(true)
 
         let traits = traitCollection
+        let gen = loadGeneration
         Task { @MainActor in
-            defer { self.setReadingBanner(false) }
+            defer {
+                if self.loadGeneration == gen {
+                    self.setReadingBanner(false)
+                }
+            }
             let candidates = await InkRecognizer.recognizeCandidates(
                 strokes: enclosed,
                 traits: traits,
                 recognitionLanguages: ["en-US"])
+            guard self.loadGeneration == gen else { return }
             let text = (candidates.first ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else {
@@ -4633,13 +4746,19 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         setReadingBanner(true)
 
         let traits = traitCollection
+        let gen = loadGeneration
         Task { @MainActor in
-            defer { self.setReadingBanner(false) }
+            defer {
+                if self.loadGeneration == gen {
+                    self.setReadingBanner(false)
+                }
+            }
             let candidates = await InkRecognizer.recognizeCandidates(
                 strokes: enclosed,
                 traits: traits,
                 recognitionLanguages: ["en-US"]
             )
+            guard self.loadGeneration == gen else { return }
             let text = (candidates.first ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else {
@@ -4751,7 +4870,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                     capability: "mathematician",
                     mood: self.settings.companionMood,
                     customMood: self.settings.customMoodText,
-                    mathDetail: self.settings.mathDetail)
+                    mathDetail: self.settings.mathDetail,
+                    noteID: NotesStore.shared.selectedNoteID,
+                    conversationId: store.conversationId)
                 let queued = Outbox.shared.enqueueIfOffline(item, error: error)
                 if queued {
                     // Keep the pending association so the box dissolves if
@@ -4958,7 +5079,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         //
         // `onMarked` is set by the view when a practice problem is on the page.
         if let onMarked = onWorkMarked {
-            onMarked(!marking.foundError)
+            if marking.verdict == "correct" || marking.verdict == "error" {
+                onMarked(marking.verdict == "correct")
+            }
         } else if marking.foundError, !marking.problem.isEmpty {
             StudyPlanner.shared.recordMistake(topic: marking.problem,
                                               mistake: marking.reason)
@@ -4988,7 +5111,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                                        detectedLines: [],
                                        needsNewPage: false)
         renderReply(marking.note, placement: placement,
-                    celebrate: !marking.foundError, matchStrokes: [])
+                    celebrate: marking.verdict == "correct", matchStrokes: [])
     }
 
     // MARK: - Worksheet mode (PEN-15)
@@ -5320,7 +5443,11 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         // once here means the upload and the later crop agree on what "the
         // image" is.
         let image = Self.normalizedUp(rawImage)
-        guard let pngData = image.pngData() ?? image.jpegData(compressionQuality: 0.92) else {
+        // Downscale + JPEG-encode the upload payload (`<= 5.5 MB`, `<= 2048 px`
+        // preserving aspect ratio so normalized [0..1] crop boxes stay exact)
+        // while keeping full-resolution `image` locally for `Self.crop`.
+        guard let uploadData = Self.visionJPEGData(image)
+                ?? image.jpegData(compressionQuality: 0.72) else {
             onStatus?("Couldn't read that photo.")
             return
         }
@@ -5342,7 +5469,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             }
             do {
                 let blocks = try await PenpalAPI.importPage(
-                    pngData: pngData, baseURL: self.settings.apiBaseURL)
+                    pngData: uploadData, baseURL: self.settings.apiBaseURL)
                 guard self.loadGeneration == gen else { return }
                 self.brainBusy = false
                 self.onThinkingChange?(false)
@@ -5534,6 +5661,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         suppressChanges = true
         canvas.drawing = PKDrawing(strokes: strokes)
         suppressChanges = false
+        lastObservedStrokeCount = strokes.count
         lastReplyStrokeCount = min(lastReplyStrokeCount, strokes.count)
         onDrawingChange?(canvas.drawing)
         // PEN-14: one undo puts the ink back. Essential for strike-through,
@@ -5667,9 +5795,11 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                                                  allowSynthesis: false)
         if let adaptive { sequence.strokes = adaptive.apply(to: sequence.strokes, baseline: placement.origin.y) }
         if sequence.clipped {
+            StyleRL.shared.endEpisode(aborted: true)
             InkUnity.shared.endSentence()
             abandonPendingBox()
             addPage()
+            onWritingStateChange?(false)
             onStatus?("Added a page — write again.")
             completion?()
             return
@@ -5715,6 +5845,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
         guard !strokes.isEmpty else {
             abandonPendingBox()
+            onWritingStateChange?(false)
             completion?()
             return
         }
@@ -5742,8 +5873,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }()
 
         let preRoll = showDetection ? 0.45 : 0.10
+        let gen = loadGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + preRoll) { [weak self] in
-            guard let self else { return }
+            guard let self, self.loadGeneration == gen, self.pendingBake != nil else { return }
             // Match animation color to bake color (and to the user's ink).
             self.renderer.inkColor = self.displayInkColor(for: bakeColor)
             // widths are already absolute tip sizes — don't re-scale by pen slider.
@@ -5838,15 +5970,18 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         canvas.addSubview(label)
         typedLabels.append(label)
 
-        placedTexts.append(TypedNoteText(text: text,
-                                         x: placement.origin.x,
-                                         y: placement.origin.y,
-                                         xHeight: placement.xHeight,
-                                         maxX: placement.maxX,
-                                         isUserMessage: isUser,
-                                         fontName: settings.replyFontName,
-                                         colorHex: storedHex))
+        let entry = TypedNoteText(text: text,
+                                  x: placement.origin.x,
+                                  y: placement.origin.y,
+                                  xHeight: placement.xHeight,
+                                  maxX: placement.maxX,
+                                  isUserMessage: isUser,
+                                  fontName: settings.replyFontName,
+                                  colorHex: storedHex)
+        placedTexts.append(entry)
         onTypedTextsChange?(placedTexts)
+        registerTypedReplyUndo(adding: entry)
+        publishUndoRedo()
 
         if announceWriting { onWritingStateChange?(true) }
         UIView.animate(withDuration: 0.7, delay: 0.1, options: [.curveEaseOut]) {
@@ -5857,6 +5992,48 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
 
         return label.frame.maxY
+    }
+
+    private func registerTypedReplyUndo(adding entry: TypedNoteText) {
+        let before = Array(placedTexts.dropLast())
+        let after = placedTexts
+        registerTypedTextsUndo(restoring: before, redoing: after)
+    }
+
+    private func registerTypedTextsUndo(restoring before: [TypedNoteText],
+                                        redoing after: [TypedNoteText]) {
+        guard let manager = canvas.undoManager else { return }
+        manager.registerUndo(withTarget: self) { target in
+            target.applyTypedTexts(before)
+            target.registerTypedTextsUndo(restoring: after, redoing: before)
+        }
+        manager.setActionName("Typed Reply")
+    }
+
+    private func applyTypedTexts(_ texts: [TypedNoteText]) {
+        typedLabels.forEach { $0.removeFromSuperview() }
+        typedLabels.removeAll()
+        placedTexts = texts
+        var typedBottom: CGFloat = 0
+        for item in texts {
+            let label = makeTypedLabel(
+                text: item.text,
+                origin: CGPoint(x: item.x, y: item.y),
+                xHeight: item.xHeight,
+                maxX: item.maxX,
+                color: displayTypedColor(from: item.colorHex, isUserMessage: item.isUserMessage),
+                fontName: item.fontName
+            )
+            canvas.addSubview(label)
+            typedLabels.append(label)
+            typedBottom = max(typedBottom, label.frame.maxY)
+        }
+        if typedBottom + lineGap * 4 > contentHeight {
+            contentHeight = typedBottom + lineGap * 4
+            updateContentLayout()
+        }
+        onTypedTextsChange?(placedTexts)
+        publishUndoRedo()
     }
 
 }

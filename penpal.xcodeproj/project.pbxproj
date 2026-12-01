@@ -378,7 +378,6 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = X5H55SY52K;
-				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = penpal/Info.plist;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;

@@ -661,10 +661,17 @@ final class NotesStore: ObservableObject {
 
     var selectedNoteBinding: Binding<Note>? {
         guard let id = selectedNoteID,
-              let idx = notes.firstIndex(where: { $0.id == id }) else { return nil }
+              notes.contains(where: { $0.id == id }) else { return nil }
         return Binding(
-            get: { self.notes[idx] },
-            set: { self.notes[idx] = $0; self.scheduleSave() }
+            get: {
+                self.notes.first(where: { $0.id == id })
+                    ?? Note(id: id, folderID: self.selectedFolderID ?? UUID())
+            },
+            set: { updated in
+                guard let idx = self.notes.firstIndex(where: { $0.id == id }) else { return }
+                self.notes[idx] = updated
+                self.scheduleSave()
+            }
         )
     }
 
@@ -1292,6 +1299,8 @@ final class NotesStore: ObservableObject {
     /// and copied attachment files so deleting one never affects the other).
     @discardableResult
     func duplicateNote(_ id: UUID) -> Note? {
+        drawingCommitTask?.cancel()
+        commitPendingDrawing()
         guard let original = notes.first(where: { $0.id == id }) else { return nil }
         let baseTitle = original.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let copyTitle = baseTitle.isEmpty ? "\(original.displayTitle) Copy" : "\(baseTitle) Copy"
@@ -1401,18 +1410,29 @@ final class NotesStore: ObservableObject {
 
     @discardableResult
     func duplicateFolder(_ id: UUID) -> NoteFolder? {
+        drawingCommitTask?.cancel()
+        commitPendingDrawing()
         guard let original = folders.first(where: { $0.id == id && $0.systemKind == nil }) else { return nil }
-        let copyName = "\(original.name) Copy"
-        let copy = createFolder(named: copyName,
-                                parentID: original.parentID,
-                                iconName: original.iconName,
-                                colorName: original.colorName)
-        let folderNotes = notes.filter { $0.folderID == id && !$0.isDeleted }
-        for note in folderNotes {
-            let newTitle = note.title.isEmpty ? "" : "\(note.title) Copy"
-            let newNote = cloneNoteContent(note, intoFolder: copy.id, title: newTitle)
-            notes.insert(newNote, at: 0)
+
+        func cloneSubtree(_ folder: NoteFolder, parentID: UUID?, isRoot: Bool) -> NoteFolder {
+            let folderName = isRoot ? "\(folder.name) Copy" : folder.name
+            let created = createFolder(named: folderName,
+                                       parentID: parentID,
+                                       iconName: folder.iconName,
+                                       colorName: folder.colorName)
+            let folderNotes = notes.filter { $0.folderID == folder.id && !$0.isDeleted }
+            for note in folderNotes {
+                let newTitle = isRoot ? (note.title.isEmpty ? "" : "\(note.title) Copy") : note.title
+                let newNote = cloneNoteContent(note, intoFolder: created.id, title: newTitle)
+                notes.insert(newNote, at: 0)
+            }
+            for child in childFolders(of: folder.id) {
+                _ = cloneSubtree(child, parentID: created.id, isRoot: false)
+            }
+            return created
         }
+
+        let copy = cloneSubtree(original, parentID: original.parentID, isRoot: true)
         scheduleSave()
         return copy
     }
@@ -1466,8 +1486,10 @@ final class NotesStore: ObservableObject {
 
     func isDescendant(folderID: UUID, of candidateAncestorID: UUID) -> Bool {
         var current: UUID? = folderID
+        var visited = Set<UUID>()
         while let p = current {
             if p == candidateAncestorID { return true }
+            guard visited.insert(p).inserted else { return true }
             current = folders.first(where: { $0.id == p })?.parentID
         }
         return false
@@ -1494,7 +1516,7 @@ final class NotesStore: ObservableObject {
         case .name:
             sorted = roots.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         case .noteCount:
-            sorted = roots.sorted { noteCount(for: $0) > noteCount(for: $1) }
+            sorted = roots.sorted { recursiveNoteCount(for: $0) > recursiveNoteCount(for: $1) }
         case .defaultOrder:
             return
         }
@@ -1517,7 +1539,7 @@ final class NotesStore: ObservableObject {
         let filename = "\(UUID().uuidString).jpg"
         let url = attachmentsDir.appendingPathComponent(filename)
         do {
-            try imageData.write(to: url)
+            try imageData.write(to: url, options: .atomic)
         } catch {
             return nil
         }
@@ -1558,32 +1580,77 @@ final class NotesStore: ObservableObject {
         return try NotebookBackup.write(contents, attachmentsDirectory: attachmentsDir)
     }
 
+    private static func isUntouchedEmptyWorkspace(_ note: Note) -> Bool {
+        note.drawingData.isEmpty
+            && note.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (note.typedTexts ?? []).isEmpty
+            && (note.replyInks ?? []).isEmpty
+            && (note.codeBlocks ?? []).isEmpty
+            && note.attachments.isEmpty
+            && (note.htmlContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// Merges a backup rather than replacing the live library. This is the
     /// only safe default for recovery: an import must never erase a semester
-    /// of newer local work. Existing note IDs win; a future conflict UI can
-    /// offer side-by-side resolution for an intentionally restored revision.
+    /// of newer local work. Existing note IDs win unless the local note is a
+    /// freshly seeded empty workspace on a clean reinstall.
     @discardableResult
     func restoreNotebookBackup(from archive: URL) throws -> NotebookBackupRestoreSummary {
         flushToDisk()
         let restore = try NotebookBackup.read(from: archive)
+        ensureSystemFolders()
 
-        let importedFolderIDs = Set(restore.contents.folders.map(\.id))
+        // Map incoming system folders (.allNotes, .notes, .recentlyDeleted) to
+        // this device's existing system folders so we never duplicate system
+        // folders or orphan restored notes in an unreachable system folder UUID.
+        var systemFolderMap: [UUID: UUID] = [:]
+        for incoming in restore.contents.folders {
+            if let kind = incoming.systemKind,
+               let localSystem = folders.first(where: { $0.systemKind == kind }) {
+                systemFolderMap[incoming.id] = localSystem.id
+            }
+        }
+
+        let customFolders = restore.contents.folders.filter { $0.systemKind == nil }
+        let importedFolderIDs = Set(customFolders.map(\.id))
         let fallbackFolderID = resolveWritableFolderID(nil)
         var skippedExistingNotes = 0
         var skippedMissingAttachments = 0
         var copiedAttachmentURLs: [URL] = []
         var stagedNotes: [Note] = []
+        var replacedEmptyWorkspace = false
 
         do {
             for original in restore.contents.notes {
-                guard !notes.contains(where: { $0.id == original.id }) else {
-                    skippedExistingNotes += 1
-                    continue
+                if let existingIdx = notes.firstIndex(where: { $0.id == original.id }) {
+                    if original.id == Self.workspaceNoteID,
+                       Self.isUntouchedEmptyWorkspace(notes[existingIdx]),
+                       !Self.isUntouchedEmptyWorkspace(original) {
+                        replacedEmptyWorkspace = true
+                    } else {
+                        skippedExistingNotes += 1
+                        continue
+                    }
                 }
                 var note = original
-                if !importedFolderIDs.contains(note.folderID)
-                    && !folders.contains(where: { $0.id == note.folderID }) {
+                if let mappedSystemID = systemFolderMap[note.folderID] {
+                    note.folderID = mappedSystemID
+                } else if !importedFolderIDs.contains(note.folderID)
+                            && !folders.contains(where: { $0.id == note.folderID }) {
                     note.folderID = fallbackFolderID
+                }
+
+                // Never carry pre-approved external domains or device capabilities
+                // across a backup boundary without fresh consent on this device.
+                if let blocks = note.codeBlocks {
+                    note.codeBlocks = blocks.map { block in
+                        var sanitized = block
+                        sanitized.runtime?.allowedDomains = []
+                        sanitized.runtime?.allowedCapabilities = []
+                        sanitized.runtime?.repairAttempts = 0
+                        sanitized.runtime?.lastRepairSummary = nil
+                        return sanitized
+                    }
                 }
 
                 var restoredAttachments: [NoteAttachment] = []
@@ -1605,22 +1672,29 @@ final class NotesStore: ObservableObject {
                 stagedNotes.append(note)
             }
         } catch {
-            // A full disk or failed file write must not leave a half-restored
-            // notebook behind. The live metadata has not changed yet, and
-            // every attachment written by this import is ours to remove.
             for url in copiedAttachmentURLs { try? FileManager.default.removeItem(at: url) }
             throw error
         }
 
         var importedFolders = 0
-        for folder in restore.contents.folders where !folders.contains(where: { $0.id == folder.id }) {
+        for var folder in customFolders where !folders.contains(where: { $0.id == folder.id }) {
+            if let pid = folder.parentID, let mappedParent = systemFolderMap[pid] {
+                folder.parentID = mappedParent
+            }
             folders.append(folder)
             importedFolders += 1
         }
         ensureSystemFolders()
+        if replacedEmptyWorkspace {
+            notes.removeAll { $0.id == Self.workspaceNoteID }
+        }
         notes.append(contentsOf: stagedNotes)
 
-        if selectedFolderID == nil { selectedFolderID = restore.contents.selectedFolderID }
+        if selectedFolderID == nil {
+            if let restoredFolder = restore.contents.selectedFolderID {
+                selectedFolderID = systemFolderMap[restoredFolder] ?? restoredFolder
+            }
+        }
         if selectedNoteID == nil { selectedNoteID = restore.contents.selectedNoteID }
         if selectedFolder == nil { selectedFolderID = fallbackFolderID }
         if selectedNote == nil { selectedNoteID = visibleNotes().first?.id }
@@ -1652,15 +1726,24 @@ final class NotesStore: ObservableObject {
         }
     }
 
-    /// Commit any debounced work and write to disk immediately. Called when
-    /// the app is backgrounded so nothing is lost if iOS kills it before the
-    /// debounce timers fire.
+    /// Commit any debounced work and write to disk synchronously. Called when
+    /// the app is backgrounded so nothing is lost if iOS suspends or kills it
+    /// before background utility queues wake up.
     func flushToDisk() {
         guard !isLoading else { return }
+        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "PenpalFlush")
+        defer {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+            }
+        }
         drawingCommitTask?.cancel()
         commitPendingDrawing()
         saveTask?.cancel()
         saveNow()
+        diskSaver.flushSync()
+        ConversationStore.shared.flush()
+        PersonalFontStore.shared.flushAllStores()
     }
 
     private func saveNow() {
@@ -1676,11 +1759,21 @@ final class NotesStore: ObservableObject {
     }
 
     nonisolated private static func readSnapshot(from url: URL) -> Snapshot? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else {
+            return nil
+        }
         if let data = try? Data(contentsOf: url),
            let snap = try? JSONDecoder().decode(Snapshot.self, from: data),
            !snap.folders.isEmpty {
             return snap
         }
+        // Quarantine unreadable/corrupt store file before `seed()` writes a
+        // fresh workspace so user data is never destroyed without a backup copy.
+        let stamp = Int(Date().timeIntervalSince1970)
+        let quarantine = url.deletingLastPathComponent()
+            .appendingPathComponent("notes_store.corrupt-\(stamp).json")
+        try? fm.copyItem(at: url, to: quarantine)
         return nil
     }
 
@@ -1744,21 +1837,15 @@ final class NotesStore: ObservableObject {
             UUID(uuidString: String(format: "5E1C0A00-0000-4000-8000-%012d", $0))
         })
 
-        let hasGuideFolder = folders.contains { $0.id == guideFolderID || $0.name == "Penpal Guide" }
+        let hasGuideFolder = folders.contains { $0.id == guideFolderID }
         let hasGuideNotes = notes.contains {
-            guideNoteIDs.contains($0.id) ||
-            $0.folderID == guideFolderID ||
-            $0.title.hasPrefix("Welcome to Penpal") ||
-            $0.normalizedTags.contains("Penpal Guide")
+            guideNoteIDs.contains($0.id) || $0.folderID == guideFolderID
         }
 
         if hasGuideFolder || hasGuideNotes {
-            folders.removeAll { $0.id == guideFolderID || $0.name == "Penpal Guide" }
+            folders.removeAll { $0.id == guideFolderID }
             notes.removeAll {
-                guideNoteIDs.contains($0.id) ||
-                $0.folderID == guideFolderID ||
-                $0.title.hasPrefix("Welcome to Penpal") ||
-                $0.normalizedTags.contains("Penpal Guide")
+                guideNoteIDs.contains($0.id) || $0.folderID == guideFolderID
             }
             if let selF = selectedFolderID, selF == guideFolderID || !folders.contains(where: { $0.id == selF }) {
                 selectedFolderID = folders.first(where: { $0.systemKind == .notes })?.id

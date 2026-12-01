@@ -96,6 +96,10 @@ final class ConversationStore {
 
     private let saver = DebouncedSaver()
 
+    func flush() {
+        saver.flushSync()
+    }
+
     private func persist() {
         let snapshot = Persisted(turns: turns)
         let url = Self.fileURL

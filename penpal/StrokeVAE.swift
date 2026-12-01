@@ -538,6 +538,25 @@ final class StrokeVAE {
 
     private let saver = DebouncedSaver()
 
+    func flush() { saver.flushSync() }
+    func cancelPendingSave() { saver.cancel() }
+
+    func reloadForActiveHand(fallbackWords: [String: [PersonalGlyph]]) {
+        saver.cancel()
+        mean = [Double](repeating: 0, count: Self.dims)
+        components = []
+        latentMean = [Double](repeating: 0, count: Self.latentDim)
+        latentStd = [Double](repeating: 0.15, count: Self.latentDim)
+        corpus = 0
+        recentSignatures = []
+        wordLatents = [:]
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            load()
+        } else if !fallbackWords.isEmpty {
+            rebuild(words: fallbackWords)
+        }
+    }
+
     private func save() {
         let payload = Persist(mean: mean, components: components,
                               latentMean: latentMean, latentStd: latentStd,

@@ -260,6 +260,19 @@ final class LigatureEngine {
 
     private let saver = DebouncedSaver()
 
+    func flush() { saver.flushSync() }
+    func cancelPendingSave() { saver.cancel() }
+
+    func reloadForActiveHand(fallbackWords: [String: [PersonalGlyph]]) {
+        saver.cancel()
+        data = Persist()
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            load()
+        } else if !fallbackWords.isEmpty {
+            rebuild(words: fallbackWords)
+        }
+    }
+
     private func save() {
         let snapshot = data
         let url = fileURL

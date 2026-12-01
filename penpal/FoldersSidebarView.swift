@@ -42,10 +42,19 @@ struct FoldersSidebarView: View {
         return roots.filter { matchesFolderOrDescendant($0, query: query) }
     }
 
-    private func matchesFolderOrDescendant(_ folder: NoteFolder, query: String) -> Bool {
+    private func matchesFolderOrDescendant(
+        _ folder: NoteFolder,
+        query: String,
+        visited: Set<UUID> = []
+    ) -> Bool {
+        guard !visited.contains(folder.id) else { return false }
         if folder.name.lowercased().contains(query) { return true }
+        var nextVisited = visited
+        nextVisited.insert(folder.id)
         let children = store.childFolders(of: folder.id)
-        return children.contains { matchesFolderOrDescendant($0, query: query) }
+        return children.contains {
+            matchesFolderOrDescendant($0, query: query, visited: nextVisited)
+        }
     }
 
     var body: some View {
@@ -532,8 +541,18 @@ struct FoldersSidebarView: View {
 
     // MARK: - Folder Tree
 
-    private func folderNode(_ folder: NoteFolder, depth: Int = 0) -> AnyView {
+    private func folderNode(
+        _ folder: NoteFolder,
+        depth: Int = 0,
+        ancestors: Set<UUID> = []
+    ) -> AnyView {
+        guard !ancestors.contains(folder.id), depth < 32 else {
+            return AnyView(EmptyView())
+        }
+        var nextAncestors = ancestors
+        nextAncestors.insert(folder.id)
         let children = store.childFolders(of: folder.id)
+            .filter { !nextAncestors.contains($0.id) }
         let row = folderRow(folder, depth: depth, hasChildren: !children.isEmpty)
 
         if children.isEmpty || !folder.isExpanded {
@@ -544,7 +563,7 @@ struct FoldersSidebarView: View {
             Group {
                 row
                 ForEach(children) { child in
-                    folderNode(child, depth: depth + 1)
+                    folderNode(child, depth: depth + 1, ancestors: nextAncestors)
                 }
             }
         )

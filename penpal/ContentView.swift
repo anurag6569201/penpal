@@ -57,6 +57,10 @@ struct MagicPaper: UIViewRepresentable {
         apply(to: viewport.paperView)
     }
 
+    static func dismantleUIView(_ viewport: PaperViewport, coordinator: ()) {
+        viewport.paperView.teardown()
+    }
+
     private func apply(to view: MagicPaperView) {
         view.settings = settings
         view.penpalEnabled = penpalEnabled
@@ -79,10 +83,25 @@ struct MagicPaper: UIViewRepresentable {
     }
 }
 
-private struct PendingInteractivePermission: Identifiable {
+private final class PendingInteractivePermission: Identifiable {
     let prompt: InteractivePermissionPrompt
-    let completion: (InteractivePermissionDecision) -> Void
+    private let completion: (InteractivePermissionDecision) -> Void
+    private(set) var resolved = false
     var id: UUID { prompt.id }
+
+    init(
+        prompt: InteractivePermissionPrompt,
+        completion: @escaping (InteractivePermissionDecision) -> Void
+    ) {
+        self.prompt = prompt
+        self.completion = completion
+    }
+
+    func resolve(_ decision: InteractivePermissionDecision) {
+        guard !resolved else { return }
+        resolved = true
+        completion(decision)
+    }
 }
 
 struct ContentView: View {
@@ -400,6 +419,11 @@ struct ContentView: View {
             InteractivePermissionView(prompt: pending.prompt) { decision in
                 finishPermission(pending, decision: decision)
             }
+            .onDisappear {
+                if !pending.resolved {
+                    finishPermission(pending, decision: .deny)
+                }
+            }
         }
         .sheet(item: studioSheetItem) { block in
             BlockStudioView(block: block, expanded: $studioFullScreen, onSave: studioSave)
@@ -480,7 +504,12 @@ struct ContentView: View {
     @ViewBuilder
     private func makeSpotlightOverlay(anchors: [TourAnchorID: Anchor<CGRect>]) -> some View {
         GeometryReader { geometry in
-            SpotlightOverlay(coordinator: tour, anchors: anchors, proxy: geometry)
+            SpotlightOverlay(
+                coordinator: tour,
+                anchors: anchors,
+                proxy: geometry,
+                drawerPresented: navigationDrawerPresented
+            )
         }
         .ignoresSafeArea()
     }
@@ -491,15 +520,24 @@ struct ContentView: View {
 
     private func handleOpenURL(_ url: URL) {
         guard url.scheme == "penpal" else { return }
-        if url.host == "tour" {
-            tour.start(fromBeginning: true)
-        } else if url.host == "workspace" {
-            store.openWorkspace()
+        Task { @MainActor in
+            await store.waitUntilLoaded()
+            if url.host == "tour" {
+                tour.start(fromBeginning: true)
+            } else if url.host == "workspace" {
+                store.openWorkspace()
+            }
         }
     }
 
     private func handleScenePhaseChange(_ phase: ScenePhase) {
-        if phase == .background || phase == .inactive {
+        if phase == .background {
+            if voice.isListening {
+                voice.stop(commit: false)
+            }
+            flushEditor()
+            store.flushToDisk()
+        } else if phase == .inactive {
             flushEditor()
             store.flushToDisk()
         }
@@ -547,10 +585,14 @@ struct ContentView: View {
         _ pending: PendingInteractivePermission,
         decision: InteractivePermissionDecision
     ) {
-        guard activePermission?.id == pending.id else { return }
-        activePermission = nil
-        pending.completion(decision)
-        guard !permissionQueue.isEmpty else { return }
+        guard !pending.resolved else { return }
+        if activePermission?.id == pending.id {
+            activePermission = nil
+        } else {
+            permissionQueue.removeAll { $0.id == pending.id }
+        }
+        pending.resolve(decision)
+        guard activePermission == nil, !permissionQueue.isEmpty else { return }
         let next = permissionQueue.removeFirst()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             activePermission = next
@@ -835,6 +877,7 @@ struct ContentView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .tourAnchor(.workspace)
             .contextMenu {
                 if let note = activeNote {
                     Button("New Note", systemImage: "square.and.pencil") {
@@ -903,7 +946,6 @@ struct ContentView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Open Penpal library, \(noteHeading) in \(folderSubtitle)")
         .accessibilityHint("Tap to open folders and notes, or long-press for quick note actions")
-        .tourAnchor(.workspace)
     }
 
     private var quickMoveNoteSheet: some View {
@@ -1343,7 +1385,6 @@ struct ContentView: View {
     }
 
     private var penpalActivityPhase: InkThinkingIndicator.Phase? {
-        if voice.isListening { return nil }
         if isReading { return .reading }
         if isThinking { return .thinking }
         if isWriting { return .writing }
@@ -1532,7 +1573,9 @@ struct ContentView: View {
     /// should be the same act as homework, in the same place, with the same
     /// pen. A separate quiz screen would make it feel like a different app.
     private func startPractice() {
-        guard !isGeneratingPractice, let weakness = planner.due.first else { return }
+        guard !isGeneratingPractice,
+              let targetNoteID = store.selectedNoteID,
+              let weakness = planner.due.first else { return }
         isGeneratingPractice = true
         let operationID = beginLoadingOperation("Preparing a practice problem…")
         Task { @MainActor in
@@ -1543,16 +1586,19 @@ struct ContentView: View {
             do {
                 let item = try await planner.practiceProblem(
                     for: weakness, baseURL: settings.apiBaseURL)
+                guard store.selectedNoteID == targetNoteID,
+                      let paper = proxy.view else { return }
                 // The single workspace is intentionally additive: practice
                 // arrives beneath the current work instead of creating a file
                 // the user must later find and manage.
-                proxy.view?.writeReplyText(item.problem)
+                paper.writeReplyText(item.problem)
                 practiceInProgress = (weakness.id, item)
                 // Closing the loop: when this page gets marked, the verdict
                 // updates the schedule instead of logging a fresh weakness.
-                proxy.view?.onWorkMarked = { wasCorrect in
+                paper.onWorkMarked = { [weak paper] wasCorrect in
+                    guard store.selectedNoteID == targetNoteID else { return }
                     planner.recordPractice(weakness.id, wasCorrect: wasCorrect)
-                    proxy.view?.onWorkMarked = nil
+                    paper?.onWorkMarked = nil
                     practiceInProgress = nil
                     statusMessage = wasCorrect
                         ? "Got it. I'll bring this back in a while to make sure it stuck."
@@ -1597,31 +1643,54 @@ struct ContentView: View {
             titleText = ""
             bodyText = ""
             loadedNoteID = nil
+            practiceInProgress = nil
             return
         }
         if force || loadedNoteID != note.id {
+            if loadedNoteID != nil && loadedNoteID != note.id {
+                practiceInProgress = nil
+            }
             flushEditor()
             titleText = note.title
             bodyText = note.body
-            loadedNoteID = note.id
             pageWidth = note.resolvedPaperWidth
             // Switching notes always leaves the page's edit mode.
             pageEditMode = false
             if note.isCoded {
                 // Coded paper renders in CodedPaperView — no canvas to load,
                 // and ink-only modes make no sense here.
+                loadedNoteID = note.id
                 penpalOn = false
                 toolsVisible = false
                 return
             }
-            // Defer load until the representable has a view.
-            DispatchQueue.main.async {
-                self.proxy.view?.loadDrawing(note.drawing,
-                                             typedTexts: note.typedTexts ?? [],
-                                             replyInks: note.replyInks ?? [],
-                                             codeBlocks: note.codeBlocks ?? [])
-                if self.toolsVisible {
-                    self.proxy.view?.setToolsVisible(true)
+            if let view = proxy.view {
+                loadedNoteID = note.id
+                view.loadDrawing(note.drawing,
+                                 typedTexts: note.typedTexts ?? [],
+                                 replyInks: note.replyInks ?? [],
+                                 codeBlocks: note.codeBlocks ?? [])
+                if toolsVisible {
+                    view.setToolsVisible(true)
+                }
+            } else {
+                // Defer load until the representable mounts its UIView; only
+                // stamp `loadedNoteID` once `loadDrawing` actually runs so
+                // `flushEditor()` can never save an empty unmounted canvas.
+                let targetID = note.id
+                DispatchQueue.main.async {
+                    guard self.store.selectedNoteID == targetID,
+                          let current = self.store.selectedNote,
+                          !current.isCoded,
+                          let view = self.proxy.view else { return }
+                    self.loadedNoteID = targetID
+                    view.loadDrawing(current.drawing,
+                                     typedTexts: current.typedTexts ?? [],
+                                     replyInks: current.replyInks ?? [],
+                                     codeBlocks: current.codeBlocks ?? [])
+                    if self.toolsVisible {
+                        view.setToolsVisible(true)
+                    }
                 }
             }
         }

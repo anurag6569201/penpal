@@ -159,14 +159,20 @@ struct SectionMetrics {
     var diagramHeight: (_ aspectRatio: CGFloat, _ width: CGFloat) -> CGFloat
 
     func height(for section: ArrangedSection, width: CGFloat) -> CGFloat {
+        let safeWidth = width.isFinite ? max(1, width) : 1
+        let raw: CGFloat
         switch section.block {
         case .ink:
-            return inkHeight(section.text, width)
+            raw = inkHeight(section.text, safeWidth)
         case .diagram:
-            return diagramHeight(max(0.2, section.aspectRatio), width)
+            let aspect = (section.aspectRatio.isFinite && section.aspectRatio >= 0.2)
+                ? section.aspectRatio : 1.0
+            raw = diagramHeight(aspect, safeWidth)
         case .interactive, .table, .checklist:
-            return blockHeight(section.preferredHeight, width)
+            let pref = section.preferredHeight.isFinite ? max(0, section.preferredHeight) : 0
+            raw = blockHeight(pref, safeWidth)
         }
+        return raw.isFinite ? max(0, raw) : 0
     }
 }
 
@@ -205,21 +211,22 @@ struct PageMetrics {
          maxColumns: Int = 2,
          promotionHeight: CGFloat = 0,
          minimumColumnWidth: CGFloat = 190) {
-        self.originX = originX
-        self.contentWidth = max(1, contentWidth)
-        self.topY = topY
-        self.lineGap = max(1, lineGap)
-        self.gutter = max(0, gutter)
+        self.originX = originX.isFinite ? originX : 0
+        self.contentWidth = contentWidth.isFinite ? max(1, contentWidth) : 320
+        self.topY = topY.isFinite ? topY : 0
+        self.lineGap = (lineGap.isFinite && lineGap >= 1) ? lineGap : 26
+        self.gutter = (gutter.isFinite && gutter >= 0) ? gutter : 0
         // Default the band gap to a blank ruled line: the same breathing space
         // a person leaves between sections.
-        self.bandSpacing = bandSpacing > 0 ? bandSpacing : self.lineGap
+        self.bandSpacing = (bandSpacing.isFinite && bandSpacing > 0) ? bandSpacing : self.lineGap
         self.maxColumns = max(1, maxColumns)
         // Default promotion at ~18 written lines. Past that a column of
         // handwriting is a wall, and the eye wants the full measure back.
-        self.promotionHeight = promotionHeight > 0
+        self.promotionHeight = (promotionHeight.isFinite && promotionHeight > 0)
             ? promotionHeight
             : self.lineGap * 18
-        self.minimumColumnWidth = max(80, minimumColumnWidth)
+        self.minimumColumnWidth = (minimumColumnWidth.isFinite && minimumColumnWidth >= 80)
+            ? minimumColumnWidth : 190
     }
 }
 
@@ -265,7 +272,8 @@ enum PageComposer {
                         template: PageTemplate,
                         page: PageMetrics,
                         metrics: SectionMetrics) -> Composition {
-        let ordered = normalise(sections, template: template, page: page)
+        let allowedColumns = allowedColumnCount(template: template, page: page)
+        let ordered = normalise(sections, allowedColumns: allowedColumns)
         guard !ordered.isEmpty else {
             return Composition(placements: [], contentBottom: page.topY, bandCount: 0)
         }
@@ -274,22 +282,27 @@ enum PageComposer {
         var bandIndex = 0
         var cursorY = snapUp(page.topY, page: page)
 
-        for band in assembleBands(ordered, template: template, page: page) {
+        for band in assembleBands(ordered, template: template, allowedColumns: allowedColumns) {
             let solved = layout(band: band,
                                 at: cursorY,
                                 bandIndex: bandIndex,
                                 page: page,
                                 metrics: metrics)
+            let hadBasePlacements = !solved.placements.isEmpty
             placements.append(contentsOf: solved.placements)
             // Overflowing stacks are not squeezed: each becomes its own
             // full-width band directly below, keeping reading order intact.
             var nextY = solved.bottom
-            for promoted in solved.promoted {
+            if hadBasePlacements {
                 bandIndex += 1
-                nextY = snapUp(nextY + page.bandSpacing, page: page)
+            }
+            for (index, promoted) in solved.promoted.enumerated() {
+                let promotedTop = (hadBasePlacements || index > 0)
+                    ? snapUp(nextY + page.bandSpacing, page: page)
+                    : cursorY
                 let stack = layout(band: Band(stacks: [ColumnStack(sections: [promoted],
                                                                   fraction: 1)]),
-                                   at: nextY,
+                                   at: promotedTop,
                                    bandIndex: bandIndex,
                                    page: page,
                                    metrics: metrics,
@@ -297,9 +310,11 @@ enum PageComposer {
                                    markPromoted: true)
                 placements.append(contentsOf: stack.placements)
                 nextY = stack.bottom
+                bandIndex += 1
             }
-            cursorY = snapUp(nextY + page.bandSpacing, page: page)
-            bandIndex += 1
+            if hadBasePlacements || !solved.promoted.isEmpty {
+                cursorY = snapUp(nextY + page.bandSpacing, page: page)
+            }
         }
 
         let bottom = placements.map(\.frame.maxY).max() ?? page.topY
@@ -310,23 +325,22 @@ enum PageComposer {
 
     // MARK: Normalisation
 
+    private static func allowedColumnCount(template: PageTemplate, page: PageMetrics) -> Int {
+        // A page too narrow for two readable columns is a one-column page.
+        // Shipping 120pt columns of handwriting to honour a plan is worse
+        // than ignoring the plan.
+        let denom = page.minimumColumnWidth + page.gutter
+        let ratio = denom > 0 ? (page.contentWidth + page.gutter) / denom : 1
+        let columnsFit = ratio.isFinite ? max(1, Int(ratio)) : 1
+        return max(1, min(min(page.maxColumns, columnsFit), template.preferredColumns))
+    }
+
     /// Apply the habits that are about ROLE and PAGE rather than content:
     /// a title opens full width, a summary sinks to the foot, and spans are
     /// widened when the page is too narrow to split.
     private static func normalise(_ sections: [ArrangedSection],
-                                  template: PageTemplate,
-                                  page: PageMetrics) -> [ArrangedSection] {
+                                  allowedColumns: Int) -> [ArrangedSection] {
         var ordered = sections.sorted { $0.priority < $1.priority }
-
-        // A page too narrow for two readable columns is a one-column page.
-        // Shipping 120pt columns of handwriting to honour a plan is worse
-        // than ignoring the plan.
-        let columnsFit = Int(
-            (page.contentWidth + page.gutter)
-            / (page.minimumColumnWidth + page.gutter)
-        )
-        let allowedColumns = max(1, min(min(page.maxColumns, columnsFit),
-                                        template.preferredColumns))
 
         for index in ordered.indices {
             if ordered[index].role.isMasthead {
@@ -374,7 +388,7 @@ enum PageComposer {
     /// sections, and reading order is worth more than a tight fit.
     private static func assembleBands(_ sections: [ArrangedSection],
                                       template: PageTemplate,
-                                      page: PageMetrics) -> [Band] {
+                                      allowedColumns: Int) -> [Band] {
         var bands: [Band] = []
         var current = Band(stacks: [])
         /// Which band and stack each already-placed section landed in, so an
@@ -401,15 +415,18 @@ enum PageComposer {
                         location[section.id] = (bands.count, target.stack)
                         continue
                     }
-                    if current.totalFraction + section.span.fraction <= 1.0001 {
+                    if current.totalFraction + section.span.fraction <= 1.0001,
+                       current.stacks.count < allowedColumns {
                         current.stacks.append(ColumnStack(sections: [section],
                                                           fraction: section.span.fraction))
                         location[section.id] = (bands.count, current.stacks.count - 1)
                         continue
                     }
                 } else if adjacency == .below,
+                          current.stacks.isEmpty,
                           target.band < bands.count,
-                          target.band == bands.count - 1 {
+                          target.band == bands.count - 1,
+                          !bands[target.band].stacks[target.stack].sections.contains(where: \.role.isMasthead) {
                     // The anchor closed the previous band; rejoin its column
                     // rather than starting a fresh one away from it.
                     bands[target.band].stacks[target.stack].sections.append(section)
@@ -431,7 +448,7 @@ enum PageComposer {
             }
 
             if current.totalFraction + section.span.fraction > 1.0001
-                || current.stacks.count >= page.maxColumns {
+                || current.stacks.count >= allowedColumns {
                 closeBand()
             }
             current.stacks.append(ColumnStack(sections: [section],
@@ -462,36 +479,58 @@ enum PageComposer {
             return SolvedBand(placements: [], bottom: top, promoted: [])
         }
 
+        var promoted: [ArrangedSection] = []
+        var activeStacks = band.stacks
+
+        // OVERFLOW PROMOTION. Partition oversized sections out of multi-column
+        // stacks up front so a column emptied by promotion does not leave a
+        // phantom blank column beside its surviving neighbour.
+        if allowPromotion, band.stacks.count > 1 {
+            let initialGutters = page.gutter * CGFloat(band.stacks.count - 1)
+            let initialUsable = max(page.minimumColumnWidth, page.contentWidth - initialGutters)
+            let initialTotal = max(0.0001, band.totalFraction)
+            var filteredStacks: [ColumnStack] = []
+            for stack in band.stacks {
+                let candidateWidth = (stack.fraction / initialTotal) * initialUsable
+                var kept: [ArrangedSection] = []
+                for section in stack.sections {
+                    let h = max(page.lineGap, metrics.height(for: section, width: candidateWidth))
+                    if h > page.promotionHeight {
+                        promoted.append(section)
+                    } else {
+                        kept.append(section)
+                    }
+                }
+                if !kept.isEmpty {
+                    filteredStacks.append(ColumnStack(sections: kept, fraction: stack.fraction))
+                }
+            }
+            activeStacks = filteredStacks
+        }
+
+        guard !activeStacks.isEmpty else {
+            return SolvedBand(placements: [], bottom: top, promoted: promoted)
+        }
+
         // Columns divide the width left over once the gutters are paid for,
         // in proportion to their spans. Two halves give equal columns; a half
         // beside a third gives 60/40 — which is what the plan asked for.
-        let gutters = page.gutter * CGFloat(band.stacks.count - 1)
+        let activeBand = Band(stacks: activeStacks)
+        let gutters = page.gutter * CGFloat(activeBand.stacks.count - 1)
         let usable = max(page.minimumColumnWidth, page.contentWidth - gutters)
-        let totalFraction = max(0.0001, band.totalFraction)
+        let totalFraction = max(0.0001, activeBand.totalFraction)
 
         var placements: [PlacedSection] = []
-        var promoted: [ArrangedSection] = []
         var x = page.originX
         var bandBottom = top
 
-        for (columnIndex, stack) in band.stacks.enumerated() {
+        for (columnIndex, stack) in activeBand.stacks.enumerated() {
             let width = (stack.fraction / totalFraction) * usable
             var y = top
 
             for section in stack.sections {
                 let height = max(page.lineGap,
                                  metrics.height(for: section, width: width))
-
-                // OVERFLOW PROMOTION. A column that has outgrown its share is
-                // not compressed and does not spill sideways — the section is
-                // lifted out and given the full measure below, the way a
-                // person starts a new line when the margin closes in.
-                let isMultiColumn = band.stacks.count > 1
-                if allowPromotion, isMultiColumn, height > page.promotionHeight {
-                    promoted.append(section)
-                    continue
-                }
-
                 let snappedTop = snapUp(y, page: page)
                 let snappedHeight = snapUp(snappedTop + height, page: page) - snappedTop
                 placements.append(PlacedSection(
@@ -523,7 +562,7 @@ enum PageComposer {
     /// passes through here — it is the reason the result reads as written on
     /// the paper rather than pasted over it.
     private static func snapUp(_ y: CGFloat, page: PageMetrics) -> CGFloat {
-        guard page.lineGap > 0 else { return y }
+        guard y.isFinite, page.lineGap > 0 else { return page.topY }
         let offset = y - page.topY
         guard offset > 0 else { return page.topY }
         return page.topY + ceil(offset / page.lineGap) * page.lineGap

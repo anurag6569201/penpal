@@ -11,13 +11,29 @@ enum InteractiveRuntimeStorage {
         WKWebsiteDataStore(forIdentifier: blockID)
     }
 
-    static func allowOnce(_ target: InteractivePermissionTarget, for blockID: UUID) {
+    private static func normalizedTarget(_ target: InteractivePermissionTarget) -> InteractivePermissionTarget? {
         switch target {
+        case .domain(let host, let reason):
+            guard let cleanHost = InteractiveRuntimePolicy.normalizePublicHost(host) else {
+                return nil
+            }
+            return .domain(host: cleanHost, reason: reason)
+        case .capability(let id, let reason):
+            let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard InteractiveRuntimePolicy.supportedCapabilities.contains(cleanID) else {
+                return nil
+            }
+            return .capability(id: cleanID, reason: reason)
+        }
+    }
+
+    static func allowOnce(_ target: InteractivePermissionTarget, for blockID: UUID) {
+        guard let clean = normalizedTarget(target) else { return }
+        sessionDenials[blockID]?.remove(clean.key)
+        switch clean {
         case .domain(let host, _):
-            guard let host = InteractiveRuntimePolicy.normalizePublicHost(host) else { return }
             sessionDomains[blockID, default: []].insert(host)
         case .capability(let id, _):
-            guard InteractiveRuntimePolicy.supportedCapabilities.contains(id) else { return }
             sessionCapabilities[blockID, default: []].insert(id)
         }
     }
@@ -31,21 +47,33 @@ enum InteractiveRuntimeStorage {
     }
 
     static func deny(_ target: InteractivePermissionTarget, for blockID: UUID) {
-        sessionDenials[blockID, default: []].insert(target.key)
+        let key = normalizedTarget(target)?.key ?? target.key.lowercased()
+        sessionDenials[blockID, default: []].insert(key)
     }
 
     static func revoke(_ target: InteractivePermissionTarget, for blockID: UUID) {
-        switch target {
-        case .domain(let host, _):
-            sessionDomains[blockID]?.remove(host)
-        case .capability(let id, _):
-            sessionCapabilities[blockID]?.remove(id)
+        if let clean = normalizedTarget(target) {
+            switch clean {
+            case .domain(let host, _):
+                sessionDomains[blockID]?.remove(host)
+            case .capability(let id, _):
+                sessionCapabilities[blockID]?.remove(id)
+            }
+            deny(clean, for: blockID)
+        } else {
+            switch target {
+            case .domain(let host, _):
+                sessionDomains[blockID]?.remove(host.lowercased())
+            case .capability(let id, _):
+                sessionCapabilities[blockID]?.remove(id.lowercased())
+            }
+            deny(target, for: blockID)
         }
-        deny(target, for: blockID)
     }
 
     static func isDenied(_ target: InteractivePermissionTarget, for blockID: UUID) -> Bool {
-        sessionDenials[blockID]?.contains(target.key) == true
+        let key = normalizedTarget(target)?.key ?? target.key.lowercased()
+        return sessionDenials[blockID]?.contains(key) == true
     }
 
     static func clearSession(for blockID: UUID) {

@@ -145,16 +145,40 @@ final class PersonalFontStore {
         }
     }
 
+    /// Flushes all five per-hand stores synchronously (called on backgrounding
+    /// and right before switching hand profiles).
+    func flushAllStores() {
+        saver.flushSync()
+        FragmentBank.shared.flush()
+        LigatureEngine.shared.flush()
+        StrokeVAE.shared.flush()
+        StyleRL.shared.flush()
+    }
+
+    func cancelPendingSaves() {
+        saver.cancel()
+        FragmentBank.shared.cancelPendingSave()
+        LigatureEngine.shared.cancelPendingSave()
+        StrokeVAE.shared.cancelPendingSave()
+        StyleRL.shared.cancelPendingSave()
+    }
+
     /// Drops every in-memory cache and reloads from the active hand's files.
     func reloadForActiveHand() {
-        saver.cancel()
+        cancelPendingSaves()
         data = PersonalFontData()
         vaeCache.removeAll()
         invalidateConsensus()
         OpticalKern.invalidateAll()
         GlyphPDM.shared.invalidateAll()
         load()
-        rebuildDerivedModels()
+        rebuildProfile()
+        FragmentBank.shared.reloadForActiveHand(fallbackWords: data.words)
+        LigatureEngine.shared.reloadForActiveHand(fallbackWords: data.words)
+        StrokeVAE.shared.reloadForActiveHand(fallbackWords: data.words)
+        let samples = data.glyphs.values.flatMap { $0 }.map { ($0, 1) }
+            + data.words.flatMap { key, variants in variants.map { ($0, max(1, key.count)) } }
+        StyleRL.shared.reloadForActiveHand(fallbackSamples: samples)
     }
 
     // MARK: - Capture
@@ -189,14 +213,16 @@ final class PersonalFontStore {
             var alts: [CGFloat] = []
             var azs: [CGFloat] = []
             var lastOffset: TimeInterval = 0
+            let tx = stroke.transform
             for point in stroke.path.interpolatedPoints(by: .distance(1)) {
+                let loc = point.location.applying(tx)
                 if let last = pts.last {
-                    let distance = hypot(point.location.x - last.x, point.location.y - last.y)
+                    let distance = hypot(loc.x - last.x, loc.y - last.y)
                     let elapsed = point.timeOffset - (ts.last ?? 0)
                     // Keep dense corner/timing samples, but discard sensor duplicates.
                     if distance < 0.45 && elapsed < 0.008 { continue }
                 }
-                pts.append(point.location)
+                pts.append(loc)
                 ws.append(point.size.width)
                 ts.append(point.timeOffset)
                 fs.append(point.force)

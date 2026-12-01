@@ -14,6 +14,7 @@ struct PenpalSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var tab: Tab = .style
     @State private var health: PenpalAPI.VerificationHealth?
+    @State private var isCheckingHealth = true
     @State private var accessToken = PenpalAPI.accessToken
     @StateObject private var hands = HandProfiles.shared
     @State private var newHandName = ""
@@ -141,7 +142,7 @@ struct PenpalSettingsView: View {
             }
             .fileImporter(
                 isPresented: $showBackupImporter,
-                allowedContentTypes: [Self.notebookBackupType],
+                allowedContentTypes: [Self.notebookBackupType, .json, .data],
                 allowsMultipleSelection: false
             ) { result in
                 switch result {
@@ -440,7 +441,9 @@ struct PenpalSettingsView: View {
     @ViewBuilder private var pageSettings: some View {
         writingPreview
         Section {
-            Toggle("Apple Pencil only", isOn: $settings.pencilOnly)
+            if UIDevice.current.userInterfaceIdiom != .phone {
+                Toggle("Apple Pencil only", isOn: $settings.pencilOnly)
+            }
             Toggle("Draw & hold to snap shapes", isOn: $settings.drawAndHoldShapes)
         } header: {
             Label("Drawing input", systemImage: "hand.draw")
@@ -581,7 +584,7 @@ struct PenpalSettingsView: View {
                     .foregroundStyle(health.map { $0.isHealthy ? Pen.inkPositive : Pen.inkCaution }
                                      ?? Pen.inkFaded)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(health?.summary ?? "Checking…")
+                    Text(health?.summary ?? (isCheckingHealth ? "Checking…" : "Couldn't reach brain right now."))
                         .font(.subheadline)
                     if let health, health.solves > 0 {
                         Text("\(health.solves) solved · \(health.cas_hits) computed exactly"
@@ -600,7 +603,9 @@ struct PenpalSettingsView: View {
             Text("Every solution is re-derived by a second, independent pass before it's written. Exact results come from a computer-algebra engine where possible.")
         }
         .task(id: settings.apiBaseURL) {
+            isCheckingHealth = true
             health = await PenpalAPI.verificationHealth(baseURL: settings.apiBaseURL)
+            isCheckingHealth = false
         }
 
         Section {
@@ -624,6 +629,7 @@ struct PenpalSettingsView: View {
                    settings.apiBaseURL != bundled {
                     Button("Use default Penpal Cloud") {
                         settings.resetAPIBaseURLToDefault()
+                        accessToken = PenpalAPI.accessToken
                         onStatus("Reconnected to Penpal Cloud.")
                     }
                 }
@@ -699,6 +705,7 @@ struct PenpalSettingsView: View {
         }
 
         Section {
+            #if DEBUG
             Toggle("Diagnostics", isOn: $settings.diagnostics)
             if settings.diagnostics {
                 Button {
@@ -707,12 +714,13 @@ struct PenpalSettingsView: View {
                     Label("Record demo strokes (Apple Pencil)", systemImage: "pencil.and.outline")
                 }
             }
+            #endif
             Button("Show gesture tips again") {
                 GestureOnboarding.shared.reset()
                 onStatus("Gesture tips will show next time you turn Penpal on.")
             }
         } header: {
-            Label("Debug", systemImage: "waveform.path.ecg")
+            Label("Tips & gestures", systemImage: "hand.point.up.left")
         } footer: {
             Text("Gestures: 2-finger tap or 3-finger swipe left to undo · 3-finger tap or swipe right to redo · draw & hold to snap geometric shapes · scribble over a term or strike through ink to erase · box a problem to send · double-underline your working to have it checked.")
         }
@@ -771,7 +779,10 @@ struct PenpalSettingsView: View {
 
     private func restoreNotebookBackup() {
         guard let url = pendingBackupURL else { return }
-        defer { pendingBackupURL = nil }
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            pendingBackupURL = nil
+        }
         do {
             let summary = try notes.restoreNotebookBackup(from: url)
             var message = "Restored \(summary.importedNotes) note"
@@ -796,7 +807,10 @@ struct PenpalSettingsView: View {
 
     private func withPendingImport(_ body: (URL) throws -> Void) {
         guard let url = pendingImportURL else { return }
-        defer { pendingImportURL = nil }
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            pendingImportURL = nil
+        }
         do {
             try body(url)
         } catch {

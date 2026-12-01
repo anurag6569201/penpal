@@ -135,17 +135,54 @@ nonisolated enum InteractiveRuntimePolicy {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty,
+              !trimmed.contains(where: {
+                  $0.isWhitespace || $0 == ";" || $0 == "'" || $0 == "\"" || $0 == "*" || $0 == "\\"
+              }) else { return nil }
         let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
         guard let components = URLComponents(string: candidate),
-              let host = components.host?.lowercased(),
-              !host.isEmpty,
-              host.contains("."),
-              host != "localhost",
-              !host.hasSuffix(".local"),
-              !host.hasSuffix(".internal"),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https" || scheme == "wss" || scheme == "http" || scheme == "ws",
+              components.user == nil,
+              components.password == nil,
+              let rawHost = components.host?.lowercased()
+                  .trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              !rawHost.isEmpty,
+              rawHost.count <= 253 else { return nil }
+        let host = rawHost
+        let reservedSuffixes = [
+            ".localhost", ".local", ".internal", ".invalid", ".test", ".onion", ".home.arpa",
+        ]
+        guard host != "localhost",
+              !reservedSuffixes.contains(where: { host.hasSuffix($0) }),
+              isValidPublicDNSName(host),
               !isPrivateAddress(host) else { return nil }
         return host
+    }
+
+    private static func isValidPublicDNSName(_ host: String) -> Bool {
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        for label in labels {
+            guard (1...63).contains(label.count),
+                  let first = label.first,
+                  let last = label.last,
+                  isASCIIAlphaNumeric(first),
+                  isASCIIAlphaNumeric(last),
+                  label.allSatisfy({ isASCIIAlphaNumeric($0) || $0 == "-" }) else {
+                return false
+            }
+        }
+        guard let tld = labels.last else { return false }
+        if tld.hasPrefix("xn--") {
+            return tld.count >= 6
+        }
+        return tld.count >= 2 && tld.allSatisfy { $0.isASCII && $0.isLetter }
+    }
+
+    private static func isASCIIAlphaNumeric(_ ch: Character) -> Bool {
+        guard let ascii = ch.asciiValue else { return false }
+        return (48...57).contains(ascii) || (97...122).contains(ascii)
     }
 
     static func normalizedDomains(

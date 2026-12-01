@@ -212,12 +212,17 @@ enum CodedPaper {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
             .map { line -> [String] in
-                line.split(separator: "|", omittingEmptySubsequences: false)
+                var inner = line
+                if inner.hasPrefix("|") { inner.removeFirst() }
+                if inner.hasSuffix("|") { inner.removeLast() }
+                return inner.split(separator: "|", omittingEmptySubsequences: false)
                     .map { $0.trimmingCharacters(in: .whitespaces) }
             }
             .filter { cells in
                 // A markdown rule row carries no information.
-                !cells.allSatisfy { $0.isEmpty || $0.allSatisfy { c in c == "-" || c == ":" } }
+                !cells.isEmpty && !cells.allSatisfy {
+                    $0.isEmpty || $0.allSatisfy { c in c == "-" || c == ":" }
+                }
             }
         guard let header = rows.first else { return tableBlockHTML }
 
@@ -248,13 +253,16 @@ enum CodedPaper {
     static func checklistBlockHTML(from body: String) -> String {
         let items = body
             .split(separator: "\n")
-            .map { line -> String in
+            .map { line -> (text: String, checked: Bool) in
                 var text = line.trimmingCharacters(in: .whitespaces)
-                for marker in ["- [ ] ", "- [x] ", "- ", "* ", "• "] {
-                    if text.hasPrefix(marker) {
-                        text = String(text.dropFirst(marker.count))
-                        break
-                    }
+                var checked = false
+                let checkedMarkers = ["- [x] ", "- [X] ", "* [x] ", "* [X] "]
+                let uncheckedMarkers = ["- [ ] ", "* [ ] ", "- ", "* ", "• "]
+                if let match = checkedMarkers.first(where: { text.hasPrefix($0) }) {
+                    checked = true
+                    text = String(text.dropFirst(match.count))
+                } else if let match = uncheckedMarkers.first(where: { text.hasPrefix($0) }) {
+                    text = String(text.dropFirst(match.count))
                 }
                 // "1. Step" / "2) Step"
                 if let dot = text.firstIndex(where: { $0 == "." || $0 == ")" }),
@@ -263,18 +271,21 @@ enum CodedPaper {
                     text = String(text[text.index(after: dot)...])
                         .trimmingCharacters(in: .whitespaces)
                 }
-                return text
+                return (text: text, checked: checked)
             }
-            .filter { !$0.isEmpty }
+            .filter { !$0.text.isEmpty }
         guard !items.isEmpty else { return checklistBlockHTML }
 
-        let rendered = items.map {
-            "<div class=\"item\"><input type=\"checkbox\">"
-            + "<span class=\"penpal-item-text\">\(escapeHTML($0))</span></div>"
+        let rendered = items.map { item in
+            let checkbox = item.checked
+                ? "<input type=\"checkbox\" checked>"
+                : "<input type=\"checkbox\">"
+            return "<div class=\"item\">\(checkbox)"
+                + "<span class=\"penpal-item-text\">\(escapeHTML(item.text))</span></div>"
         }.joined()
 
         return checklistBlockHTML.replacingOccurrences(
-            of: "<div class=\"item\"><input type=\"checkbox\"><span class=\"penpal-item-text\">First item</span></div>\n      <div class=\"item\"><input type=\"checkbox\"><span class=\"penpal-item-text\">Second item</span></div>\n      <div class=\"item\"><input type=\"checkbox\"><span class=\"penpal-item-text\">Third item</span></div>",
+            of: "<div class=\"item\"><input type=\"checkbox\"><span class=\"penpal-item-text\">First item</span></div>\n  <div class=\"item\"><input type=\"checkbox\"><span class=\"penpal-item-text\">Second item</span></div>\n  <div class=\"item\"><input type=\"checkbox\"><span class=\"penpal-item-text\">Third item</span></div>",
             with: rendered)
     }
 
@@ -446,6 +457,7 @@ struct CodedPaperView: View {
 
     @State private var mode: Mode = .paper
     @State private var html: String = ""
+    @State private var baselineHTML: String = ""
     @State private var renderedHTML: String = ""
     @State private var loadedNoteID: UUID?
     @State private var saveTask: Task<Void, Never>?
@@ -511,24 +523,31 @@ struct CodedPaperView: View {
         guard loadedNoteID != note.id else { return }
         commitNow()   // don't lose pending edits of the previous coded paper
         loadedNoteID = note.id
-        html = note.htmlContent ?? CodedPaper.starterHTML
-        renderedHTML = CodedPaper.fullDocument(from: html)
+        let initial = note.htmlContent ?? CodedPaper.starterHTML
+        baselineHTML = initial
+        html = initial
+        renderedHTML = CodedPaper.fullDocument(from: initial)
         mode = .paper
     }
 
     private func scheduleSave(_ value: String) {
-        guard let id = loadedNoteID else { return }
+        guard let id = loadedNoteID, value != baselineHTML else { return }
         saveTask?.cancel()
         saveTask = Task {
             try? await Task.sleep(nanoseconds: 600_000_000)
             guard !Task.isCancelled else { return }
-            store.updateHTML(value, for: id)
+            await MainActor.run {
+                guard loadedNoteID == id, value != baselineHTML else { return }
+                baselineHTML = value
+                store.updateHTML(value, for: id)
+            }
         }
     }
 
     private func commitNow() {
-        guard let id = loadedNoteID else { return }
         saveTask?.cancel()
+        guard let id = loadedNoteID, html != baselineHTML else { return }
+        baselineHTML = html
         store.updateHTML(html, for: id)
     }
 }
@@ -538,8 +557,42 @@ struct CodedPaperView: View {
 private struct WebPaper: UIViewRepresentable {
     let html: String
 
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate {
         var lastHTML = ""
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url,
+                  let scheme = url.scheme?.lowercased() else {
+                decisionHandler(.cancel)
+                return
+            }
+            if scheme == "about" || scheme == "data" || scheme == "blob" {
+                decisionHandler(.allow)
+                return
+            }
+            if let base = CodeBlockView.contentBaseURL,
+               scheme == base.scheme?.lowercased(),
+               url.host?.lowercased() == base.host?.lowercased() {
+                decisionHandler(.allow)
+                return
+            }
+            if navigationAction.targetFrame?.isMainFrame == false,
+               (scheme == "https" || scheme == "http"),
+               let host = url.host,
+               InteractiveRuntimePolicy.normalizePublicHost(host) != nil {
+                decisionHandler(.allow)
+                return
+            }
+            if navigationAction.navigationType == .linkActivated,
+               (scheme == "https" || scheme == "http") {
+                UIApplication.shared.open(url)
+            }
+            decisionHandler(.cancel)
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -548,6 +601,7 @@ private struct WebPaper: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = context.coordinator
         // Transparent so the page sits on the app's paper background —
         // the web content should feel like part of the note, not a browser.
         web.isOpaque = false

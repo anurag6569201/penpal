@@ -66,14 +66,13 @@ struct HandAwareReplyProvider: ReplyProvider {
         let bank = Array(trained).sorted()
         if bank.count >= 4 {
             let a = bank[index % bank.count]
-            let b = bank[(index + 3) % bank.count]
-            let c = bank[(index + 5) % bank.count]
+            let b = bank[(index + 1) % bank.count]
+            let c = bank[(index + 2) % bank.count]
             candidates += [
                 "i love \(a) and \(b)",
                 "tell me about \(a)",
                 "what a \(a) day with \(b)",
                 "you write about \(a) and \(c)",
-                "\(a) \(b) \(c)",
             ]
         }
 
