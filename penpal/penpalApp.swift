@@ -13,6 +13,8 @@ struct penpalApp: App {
         // Ensure per-hand profile directory migration runs at launch, before
         // any calibration sample is saved.
         _ = HandProfiles.shared
+        // Begin listening for StoreKit 2 transaction updates & entitlements from frame 1.
+        PenpalStore.shared.start()
     }
 
     var body: some Scene {

@@ -5,6 +5,7 @@
 //  Former ContentView settings — now opened from the Notes ⋯ menu.
 //
 
+import StoreKit
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
@@ -30,10 +31,13 @@ struct PenpalSettingsView: View {
     @State private var showReplaceConfirm = false
     @State private var importError: String?
     @StateObject private var notes = NotesStore.shared
+    @StateObject private var penpalStore = PenpalStore.shared
     @State private var showBackupImporter = false
     @State private var pendingBackupURL: URL?
     @State private var showRestoreConfirm = false
     @State private var showAIConsentSheet = false
+    @State private var showPaywall = false
+    @State private var showManageSubscriptions = false
     @State private var showPrivacyInfo = false
     @State private var showReportIssue = false
     #if DEBUG
@@ -245,6 +249,19 @@ struct PenpalSettingsView: View {
                 .presentationDetents([.medium])
                 .presentationBackground(Pen.paper)
             }
+            .sheet(isPresented: $showPaywall) {
+                PaywallView(
+                    store: penpalStore,
+                    settings: settings,
+                    reason: .upgrade,
+                    onUnlocked: {
+                        onStatus("Welcome to Penpal Pro — unlimited Ink Illustrations & Studio tools are active.")
+                    }
+                )
+                .presentationDetents([.large])
+                .presentationBackground(Pen.paper)
+            }
+            .manageSubscriptionsSheet(isPresented: $showManageSubscriptions)
         }
     }
 
@@ -607,6 +624,68 @@ struct PenpalSettingsView: View {
     }
 
     @ViewBuilder private var behaviorSettings: some View {
+        Section {
+            if penpalStore.isPro {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundStyle(Pen.inkPositive)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(penpalStore.activePlanTitle ?? "Penpal Pro")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Unlimited Ink Illustrations, Photo Tracing, Interactive Blocks & Scans.")
+                            .font(.caption)
+                            .foregroundStyle(Pen.inkFaded)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 2)
+
+                Button("Manage Subscription") {
+                    showManageSubscriptions = true
+                }
+            } else {
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(Pen.inkAccent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Penpal Free")
+                            .font(.subheadline.weight(.semibold))
+                        Text("\(penpalStore.remainingFreeStudioToday) of \(PenpalStore.freeDailyStudioLimit) free Studio creations left today")
+                            .font(.caption)
+                            .foregroundStyle(Pen.inkFaded)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 2)
+
+                Button {
+                    showPaywall = true
+                } label: {
+                    Label("Upgrade to Penpal Pro", systemImage: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+
+            Button("Restore Purchases") {
+                Task {
+                    let restored = await penpalStore.restorePurchases()
+                    onStatus(
+                        restored
+                            ? "Penpal Pro restored."
+                            : "No active Penpal Pro subscription found for this Apple Account."
+                    )
+                }
+            }
+
+            #if DEBUG
+            Toggle("Simulate Penpal Pro (Debug)", isOn: $penpalStore.debugForcePro)
+            #endif
+        } header: {
+            Label("Subscription", systemImage: "creditcard")
+        } footer: {
+            Text("Penpal writing, math solving, handwriting training, and your notebook stay free. Penpal Pro unlocks unlimited Ink Illustrations, Photo Tracing, Interactive Blocks, Page Arranger, and Photo Page Import.")
+        }
+
         // PEN-04 — verification health, stated plainly. If answers are going
         // out unchecked the user should hear it from us, not discover it.
         Section {

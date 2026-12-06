@@ -166,6 +166,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     /// Fired when a cloud AI action needs explicit third-party AI consent
     /// before transmitting user content (App Store Guidelines 5.1.1 / 5.1.2).
     var onCloudAIConsentRequest: ((@escaping (Bool) -> Void) -> Void)?
+    /// Fired when the user reaches their daily free Cloud AI limit and needs
+    /// Penpal Pro to continue with cloud-backed features.
+    var onPaywallRequest: ((@escaping (Bool) -> Void) -> Void)?
     var onDrawingChange: ((PKDrawing) -> Void)?
     var onUndoRedoChange: ((Bool, Bool) -> Void)?
     /// Fired whenever the typed (font-style) Penpal texts on this page change,
@@ -1047,6 +1050,49 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
     }
 
+    /// Enforces Third-Party AI consent on all cloud requests, and Penpal Pro /
+    /// daily free Studio quota ONLY on heavy visual & creative Pro Studio tools
+    /// (`PenpalCloudFeature.proStudio`). Ordinary Penpal writing (`.writing`)
+    /// is never blocked behind payment.
+    private func readyForCloudRequest(
+        feature: PenpalCloudFeature,
+        retry: @escaping () -> Void
+    ) -> Bool {
+        if !settings.aiCloudConsentGranted {
+            withCloudAIConsent(allowed: retry)
+            return false
+        }
+        if !PenpalStore.shared.canUse(feature) {
+            withPaywallAccess(allowed: retry)
+            return false
+        }
+        PenpalStore.shared.recordUse(of: feature)
+        return true
+    }
+
+    private func withPaywallAccess(allowed: @escaping () -> Void) {
+        if PenpalStore.shared.canUse(.proStudio) {
+            allowed()
+            return
+        }
+        guard let request = onPaywallRequest else {
+            abandonPendingBox()
+            setReadingBanner(false)
+            onStatus?("You’ve used today’s \(PenpalStore.freeDailyStudioLimit) free Pro Studio creations. Upgrade to Penpal Pro in Settings for unlimited Ink Illustrations & Studio tools.")
+            return
+        }
+        let gen = loadGeneration
+        request { [weak self] unlocked in
+            guard let self, self.loadGeneration == gen else { return }
+            if unlocked && PenpalStore.shared.canUse(.proStudio) {
+                allowed()
+            } else {
+                self.abandonPendingBox()
+                self.setReadingBanner(false)
+            }
+        }
+    }
+
     /// Runs `allowed` immediately when Cloud AI is already consented, or
     /// requests explicit third-party AI consent before any network upload.
     private func withCloudAIConsent(
@@ -1101,12 +1147,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Solving this needs the brain — enable it in Settings → Behavior.")
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.solveStreaming(expression, placement: placement, sourceStrokes: sourceStrokes)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .writing, retry: { [weak self] in
+            self?.solveStreaming(expression, placement: placement, sourceStrokes: sourceStrokes)
+        }) else { return }
         let store = ConversationStore.shared
         let history = store.historyForAPI()
         onThinkingChange?(true)
@@ -1321,12 +1364,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Tracing needs the brain server — enable it in Settings → Behavior.")
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.traceExternalPhoto(rawImage)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+            self?.traceExternalPhoto(rawImage)
+        }) else { return }
 
         let image = Self.normalizedUp(rawImage)
         guard let jpegData = Self.visionJPEGData(image) else {
@@ -2626,11 +2666,19 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             requestIllustration(trimmed)
             return
         }
-        if settings.useBrain && !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.sendTextMessage(trimmed)
+        if settings.useBrain {
+            if !settings.aiCloudConsentGranted {
+                withCloudAIConsent { [weak self] in
+                    self?.sendTextMessage(trimmed)
+                }
+                return
             }
-            return
+            if wantsInteractive && !PenpalStore.shared.canUse(.proStudio) {
+                withPaywallAccess { [weak self] in
+                    self?.sendTextMessage(trimmed)
+                }
+                return
+            }
         }
         idleTimer?.invalidate()
         guard !brainBusy, !renderer.isWriting, pendingBake == nil else {
@@ -3709,12 +3757,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Debate Partner needs the brain — enable it in Settings → Behavior.")
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.requestDebateTurn(message, placement: placement, sourceStrokes: sourceStrokes)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .writing, retry: { [weak self] in
+            self?.requestDebateTurn(message, placement: placement, sourceStrokes: sourceStrokes)
+        }) else { return }
 
         brainBusy = true
         onThinkingChange?(true)
@@ -3771,17 +3816,14 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             )
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.requestLanguageTurn(
-                    message,
-                    placement: placement,
-                    sourceBounds: sourceBounds,
-                    sourceStrokes: sourceStrokes
-                )
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .writing, retry: { [weak self] in
+            self?.requestLanguageTurn(
+                message,
+                placement: placement,
+                sourceBounds: sourceBounds,
+                sourceStrokes: sourceStrokes
+            )
+        }) else { return }
 
         brainBusy = true
         onThinkingChange?(true)
@@ -3955,12 +3997,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("The arranger needs the brain — enable it in Settings → Behavior.")
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.requestArrangedPage(message)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+            self?.requestArrangedPage(message)
+        }) else { return }
         guard !brainBusy, !renderer.isWriting, pendingBake == nil else {
             onStatus?("Wait for the current page to finish.")
             return
@@ -4189,12 +4228,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Illustrator needs the brain — enable it in Settings → Behavior.")
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.requestIllustration(message, refusalPlacement: refusalPlacement)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+            self?.requestIllustration(message, refusalPlacement: refusalPlacement)
+        }) else { return }
 
         brainBusy = true
         onThinkingChange?(true)
@@ -4250,12 +4286,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     /// failure" (companion); nil means fail silently with a status (math).
     private func askBrain(_ message: String, placement: ReplyPlacement,
                           capability: String, fallbackInk: [PKStroke]?) {
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.askBrain(message, placement: placement, capability: capability, fallbackInk: fallbackInk)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .writing, retry: { [weak self] in
+            self?.askBrain(message, placement: placement, capability: capability, fallbackInk: fallbackInk)
+        }) else { return }
         onThinkingChange?(true)
         onWritingStateChange?(true)
         onStatus?("")
@@ -4314,12 +4347,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             )
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.requestInteractive(message, placement: placement, sourceStrokes: sourceStrokes)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+            self?.requestInteractive(message, placement: placement, sourceStrokes: sourceStrokes)
+        }) else { return }
         onThinkingChange?(true)
         onWritingStateChange?(true)
         onStatus?("")
@@ -5138,12 +5168,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Boxed problems need the brain — enable it in Settings → Behavior.")
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.solveBoxedProblem(box, all: all)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .writing, retry: { [weak self] in
+            self?.solveBoxedProblem(box, all: all)
+        }) else { return }
         // The picture is a CROP of the boxed region — every stroke visible
         // inside the loop is in it (minus the loop itself), so nothing the
         // user boxed can go missing from the problem.
@@ -5361,12 +5388,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Checking working needs the brain — enable it in Settings → Behavior.")
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.checkWorking(in: content, strokes: all)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .writing, retry: { [weak self] in
+            self?.checkWorking(in: content, strokes: all)
+        }) else { return }
         let region = content.insetBy(dx: -10, dy: -10)
         guard let png = Self.renderInkImage(strokes: all, region: region) else {
             onStatus?("Couldn't read that working.")
@@ -5484,12 +5508,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Worksheets need the brain — enable it in Settings → Behavior.")
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.solveWorksheet(in: region)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+            self?.solveWorksheet(in: region)
+        }) else { return }
         let padded = region.insetBy(dx: -10, dy: -10)
         guard let png = Self.renderInkImage(strokes: all, region: padded) else {
             onStatus?("Couldn't read that page.")
@@ -5632,12 +5653,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Vision needs the brain — enable it in Settings → Behavior.")
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.respondToExternalPhoto(rawImage, prompt: prompt)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+            self?.respondToExternalPhoto(rawImage, prompt: prompt)
+        }) else { return }
         guard !brainBusy, !renderer.isWriting, pendingBake == nil else {
             onStatus?("Wait for the current reply to finish.")
             return
@@ -5782,12 +5800,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Photo import needs the brain — enable it in Settings → Behavior.")
             return
         }
-        if !settings.aiCloudConsentGranted {
-            withCloudAIConsent { [weak self] in
-                self?.importPhotoPage(rawImage)
-            }
-            return
-        }
+        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+            self?.importPhotoPage(rawImage)
+        }) else { return }
         // A camera photo's backing CGImage is frequently stored rotated, with
         // `imageOrientation` metadata describing how to display it upright.
         // `pngData()`/`jpegData()` bake that rotation in when encoding for

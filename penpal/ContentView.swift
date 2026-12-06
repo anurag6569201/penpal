@@ -32,6 +32,7 @@ struct MagicPaper: UIViewRepresentable {
         @escaping (InteractivePermissionDecision) -> Void
     ) -> Void
     var onCloudAIConsentRequest: (@escaping (Bool) -> Void) -> Void
+    var onPaywallRequest: (@escaping (Bool) -> Void) -> Void
     var onDrawingChange: (PKDrawing) -> Void
     var onUndoRedoChange: (Bool, Bool) -> Void
     var onGestureFeedback: (MagicPaperView.GestureFeedback) -> Void
@@ -73,6 +74,7 @@ struct MagicPaper: UIViewRepresentable {
         view.onStatus = onStatus
         view.onInteractivePermissionRequest = onInteractivePermissionRequest
         view.onCloudAIConsentRequest = onCloudAIConsentRequest
+        view.onPaywallRequest = onPaywallRequest
         view.onDrawingChange = onDrawingChange
         view.onUndoRedoChange = onUndoRedoChange
         view.onGestureFeedback = onGestureFeedback
@@ -111,6 +113,7 @@ private final class PendingInteractivePermission: Identifiable {
 struct ContentView: View {
     @StateObject private var store = NotesStore.shared
     @StateObject private var settings = HandwritingSettings.shared
+    @StateObject private var penpalStore = PenpalStore.shared
     @StateObject private var outbox = Outbox.shared
     @StateObject private var onboarding = GestureOnboarding.shared
     @StateObject private var voice = VoiceInput.shared
@@ -156,6 +159,9 @@ struct ContentView: View {
     @State private var permissionQueue: [PendingInteractivePermission] = []
     @State private var showAIConsent = false
     @State private var pendingAIConsentCompletions: [(Bool) -> Void] = []
+    @State private var showPaywall = false
+    @State private var paywallReason: PaywallView.Reason = .upgrade
+    @State private var pendingPaywallCompletions: [(Bool) -> Void] = []
     @State private var incomingBackupURL: URL?
     @State private var showIncomingBackupConfirm = false
     @State private var incomingGlyphURL: URL?
@@ -441,6 +447,7 @@ struct ContentView: View {
         }
         .modifier(ConsentAndImportModifiers(
             settings: settings,
+            penpalStore: penpalStore,
             showAIConsent: $showAIConsent,
             hasPendingConsentCallbacks: { !pendingAIConsentCompletions.isEmpty },
             onAllowConsent: {
@@ -454,6 +461,20 @@ struct ContentView: View {
             },
             onConsentDisappear: {
                 resolveCloudAIConsent(granted: settings.isCloudAIAuthorized)
+            },
+            showPaywall: $showPaywall,
+            paywallReason: paywallReason,
+            hasPendingPaywallCallbacks: { !pendingPaywallCompletions.isEmpty },
+            onPaywallUnlocked: {
+                resolvePaywall(unlocked: true)
+                presentStatus("Welcome to Penpal Pro — unlimited Ink Illustrations & Studio tools are active.")
+            },
+            onPaywallDismiss: {
+                let wasLimit = paywallReason == .dailyLimitReached
+                resolvePaywall(unlocked: penpalStore.isPro)
+                if wasLimit && !penpalStore.isPro {
+                    presentStatus("You’ve used today’s \(PenpalStore.freeDailyStudioLimit) free Studio creations — Penpal writing and math stay free anytime.")
+                }
             },
             showIncomingBackupConfirm: $showIncomingBackupConfirm,
             showIncomingGlyphChoices: $showIncomingGlyphChoices,
@@ -623,6 +644,28 @@ struct ContentView: View {
         }
         if granted {
             Outbox.shared.drain(settings: settings)
+        }
+    }
+
+    private func requestPaywall(reason: PaywallView.Reason = .dailyLimitReached,
+                                completion: @escaping (Bool) -> Void) {
+        if penpalStore.canUse(.proStudio) && reason == .dailyLimitReached {
+            completion(true)
+            return
+        }
+        paywallReason = reason
+        pendingPaywallCompletions.append(completion)
+        if !showPaywall {
+            showPaywall = true
+        }
+    }
+
+    private func resolvePaywall(unlocked: Bool) {
+        showPaywall = false
+        let callbacks = pendingPaywallCompletions
+        pendingPaywallCompletions.removeAll()
+        for callback in callbacks {
+            callback(unlocked)
         }
     }
 
@@ -1696,6 +1739,9 @@ struct ContentView: View {
                 onCloudAIConsentRequest: { completion in
                     requestCloudAIConsent(completion: completion)
                 },
+                onPaywallRequest: { completion in
+                    requestPaywall(reason: .dailyLimitReached, completion: completion)
+                },
                 onDrawingChange: { drawing in
                     store.updateSelectedDrawing(drawing)
                 },
@@ -2174,6 +2220,12 @@ struct ContentView: View {
             addWritingSpace()
         }
         Divider()
+        if !penpalStore.isPro {
+            Button("Upgrade to Penpal Pro", systemImage: "sparkles") {
+                paywallReason = .upgrade
+                showPaywall = true
+            }
+        }
         Button("Train Handwriting", systemImage: "signature") { showTraining = true }
         Button("Penpal Settings", systemImage: "slider.horizontal.3") { showSettings = true }
     }
@@ -2224,11 +2276,17 @@ struct ContentView: View {
 
 private struct ConsentAndImportModifiers: ViewModifier {
     @ObservedObject var settings: HandwritingSettings
+    @ObservedObject var penpalStore: PenpalStore
     @Binding var showAIConsent: Bool
     let hasPendingConsentCallbacks: () -> Bool
     let onAllowConsent: () -> Void
     let onDeclineConsent: () -> Void
     let onConsentDisappear: () -> Void
+    @Binding var showPaywall: Bool
+    let paywallReason: PaywallView.Reason
+    let hasPendingPaywallCallbacks: () -> Bool
+    let onPaywallUnlocked: () -> Void
+    let onPaywallDismiss: () -> Void
     @Binding var showIncomingBackupConfirm: Bool
     @Binding var showIncomingGlyphChoices: Bool
     @Binding var showIncomingGlyphReplaceConfirm: Bool
@@ -2249,6 +2307,22 @@ private struct ConsentAndImportModifiers: ViewModifier {
                             onConsentDisappear()
                         }
                     }
+            }
+            .sheet(isPresented: $showPaywall) {
+                PaywallView(
+                    store: penpalStore,
+                    settings: settings,
+                    reason: paywallReason,
+                    onUnlocked: onPaywallUnlocked,
+                    onDismiss: onPaywallDismiss
+                )
+                .presentationDetents([.large])
+                .presentationBackground(Pen.paper)
+                .onDisappear {
+                    if hasPendingPaywallCallbacks() {
+                        onPaywallDismiss()
+                    }
+                }
             }
             .confirmationDialog(
                 "Restore notebook backup?",
