@@ -37,6 +37,11 @@ struct InkStroke {
     var confidence: CGFloat = 0.35
 }
 
+nonisolated enum HandwritingFlowMode: String, Codable, Sendable {
+    case strict
+    case natural
+}
+
 struct WritingSequence {
     var strokes: [InkStroke]
     var bottomY: CGFloat
@@ -333,12 +338,67 @@ enum StrokeFont {
                        lineGap: CGFloat,
                        maxY: CGFloat,
                        messiness: CGFloat,
-                       useUserHand: Bool = false) -> (strokes: [InkStroke], bottomY: CGFloat) {
+                       useUserHand: Bool = false,
+                       flowMode: HandwritingFlowMode? = nil) -> (strokes: [InkStroke], bottomY: CGFloat) {
         let sequence = layoutSequence(text: text, origin: origin, xHeight: xHeight,
                                       maxX: maxX, lineGap: lineGap, maxY: maxY,
                                       messiness: messiness, useUserHand: useUserHand,
-                                      settings: .shared)
+                                      settings: .shared, allowSynthesis: false,
+                                      flowMode: flowMode)
         return (sequence.strokes, sequence.bottomY)
+    }
+
+    private struct SlotKey: Hashable {
+        var wordIndex: Int
+        var letterIndex: Int
+        var ch: Character
+    }
+
+    private struct WordSlotKey: Hashable {
+        var wordIndex: Int
+        var word: String
+    }
+
+    private static func slotSeed(wordIndex: Int, letterIndex: Int) -> UInt64 {
+        var h: UInt64 = 0x9E3779B97F4A7C15
+        h ^= UInt64(bitPattern: Int64(wordIndex)) &* 0xBF58476D1CE4E5B9
+        h = (h ^ (h >> 30)) &* 0xBF58476D1CE4E5B9
+        h ^= UInt64(bitPattern: Int64(letterIndex)) &* 0x94D049BB133111EB
+        h = (h ^ (h >> 27)) &* 0x94D049BB133111EB
+        return h ^ (h >> 31)
+    }
+
+    /// Minimum horizontal gap between `prev`'s right ink profile and `next`'s
+    /// left ink profile across shared y-bands when `next` starts at `prev.width`.
+    private static func minSharedBandGap(prev: PersonalGlyph, next: PersonalGlyph) -> CGFloat? {
+        let bins = 12
+        let yLo: CGFloat = -0.45
+        let yHi: CGFloat = 1.55
+        var rightA = [CGFloat?](repeating: nil, count: bins)
+        var leftB = [CGFloat?](repeating: nil, count: bins)
+        func bin(_ y: CGFloat) -> Int? {
+            let t = (y - yLo) / (yHi - yLo)
+            guard t >= 0, t < 1 else { return nil }
+            return Int(t * CGFloat(bins))
+        }
+        for pts in prev.strokes {
+            for p in pts {
+                guard let b = bin(p.y) else { continue }
+                rightA[b] = max(rightA[b] ?? -.greatestFiniteMagnitude, p.x)
+            }
+        }
+        for pts in next.strokes {
+            for p in pts {
+                guard let b = bin(p.y) else { continue }
+                leftB[b] = min(leftB[b] ?? .greatestFiniteMagnitude, p.x)
+            }
+        }
+        var minGap = CGFloat.greatestFiniteMagnitude
+        for b in 0..<bins {
+            guard let r = rightA[b], let l = leftB[b] else { continue }
+            minGap = min(minGap, (prev.width - r) + l)
+        }
+        return minGap < .greatestFiniteMagnitude ? minGap : nil
     }
 
     @MainActor
@@ -351,20 +411,80 @@ enum StrokeFont {
                                messiness: CGFloat,
                                useUserHand: Bool = false,
                                settings: HandwritingSettings,
-                               allowSynthesis: Bool = false) -> WritingSequence {
+                               allowSynthesis: Bool = false,
+                               flowMode: HandwritingFlowMode? = nil) -> WritingSequence {
 
+        let effectiveMode = flowMode ?? (allowSynthesis ? .natural : .strict)
+        let effectiveAllowSynthesis = allowSynthesis || effectiveMode == .natural
         let store = PersonalFontStore.shared
         let style = StyleRL.shared.active
         let effectiveMess = min(1, max(0, messiness * (useUserHand ? style.messinessScale : 1)))
         let userLetterSpacing = CGFloat(settings.letterSpacingScale)
+        let profile = store.profile
+
+        let baseLetterGap: CGFloat
+        if effectiveMode == .natural, useUserHand {
+            let c = min(1, max(0, profile.connectedness))
+            if c > 0.35 {
+                let t = (c - 0.35) / 0.65
+                baseLetterGap = StrokeFont.letterSpacing - t * (StrokeFont.letterSpacing - 0.07)
+            } else {
+                baseLetterGap = StrokeFont.letterSpacing
+            }
+        } else {
+            baseLetterGap = StrokeFont.letterSpacing
+        }
+
         // Adjust the blank gap, never the ink's advance as a whole. Scaling
         // the whole advance made tight spacing overlap the previous letter.
         func spacedAdvance(_ advance: CGFloat, size: CGFloat) -> CGFloat {
-            advance + StrokeFont.letterSpacing * size * (userLetterSpacing - 1)
+            advance + baseLetterGap * size * (userLetterSpacing - 1)
         }
         let punctuation: Set<Character> = [".", ",", "!", "?", "'", "\""]
 
-        func charAdvance(_ ch: Character) -> CGFloat {
+        // Slot caches for `.natural` mode so `tokenWidth` and the render pass
+        // observe the exact same resolved glyphs and advances 1:1.
+        var charSlotCache: [SlotKey: (glyph: PersonalGlyph, confidence: CGFloat, source: WordInkSource)?] = [:]
+        var wordSlotCache: [WordSlotKey: (glyph: PersonalGlyph, source: WordInkSource)?] = [:]
+
+        func resolveNaturalCharSlot(_ ch: Character, wordIndex: Int, letterIndex: Int)
+            -> (glyph: PersonalGlyph, confidence: CGFloat, source: WordInkSource)? {
+            let key = SlotKey(wordIndex: wordIndex, letterIndex: letterIndex, ch: ch)
+            if let cached = charSlotCache[key] { return cached }
+            let seed = slotSeed(wordIndex: wordIndex, letterIndex: letterIndex)
+            let resolved: (glyph: PersonalGlyph, confidence: CGFloat, source: WordInkSource)?
+            if useUserHand {
+                resolved = store.resolveNaturalChar(ch, messiness: effectiveMess, seed: seed)
+            } else if let synth = HandwritingStyleTransfer.synthesizeGlyph(
+                for: ch, style: .default, corpusGlyphs: [:], messiness: effectiveMess, seed: seed
+            ) {
+                resolved = (synth, 0.5, .letters)
+            } else {
+                resolved = nil
+            }
+            charSlotCache[key] = resolved
+            return resolved
+        }
+
+        func resolveNaturalWordSlot(_ word: String, wordIndex: Int)
+            -> (glyph: PersonalGlyph, source: WordInkSource)? {
+            let key = WordSlotKey(wordIndex: wordIndex, word: word)
+            if let cached = wordSlotCache[key] { return cached }
+            let seed = slotSeed(wordIndex: wordIndex, letterIndex: 0)
+            let resolved = useUserHand
+                ? store.resolveNaturalWord(word, messiness: effectiveMess, seed: seed)
+                : nil
+            wordSlotCache[key] = resolved
+            return resolved
+        }
+
+        func charAdvance(_ ch: Character, wordIndex: Int, letterIndex: Int) -> CGFloat {
+            if effectiveMode == .natural {
+                if let slot = resolveNaturalCharSlot(ch, wordIndex: wordIndex, letterIndex: letterIndex) {
+                    return (slot.glyph.width + baseLetterGap * userLetterSpacing) * xHeight
+                }
+                return (glyph(for: ch).width + baseLetterGap * userLetterSpacing) * xHeight
+            }
             if useUserHand, let a = store.advance(ch, size: xHeight) { return spacedAdvance(a, size: xHeight) }
             return spacedAdvance(advance(ch, size: xHeight), size: xHeight)
         }
@@ -377,55 +497,95 @@ enum StrokeFont {
             return count
         }
 
-        func pairAdjustment(_ a: Character, _ b: Character, size: CGFloat) -> CGFloat {
+        func pairAdjustment(_ a: Character, _ b: Character, size: CGFloat,
+                            prevGlyph: PersonalGlyph? = nil,
+                            nextGlyph: PersonalGlyph? = nil) -> CGFloat {
             guard a.isLetter || a.isNumber, b.isLetter || b.isNumber else { return 0 }
             let tip = ReplyInkStyle.baseWidth(xHeight: size, weight: settings.penWidthScale)
             // OpticalKern measures centerlines. Reserve room for the visible
             // stroke edges too, so heavier ink cannot close up every counter.
             let outlineGap = max(0, tip / size + 0.06 - 0.12)
-            return (OpticalKern.kern(a, b) + outlineGap) * size * userLetterSpacing
+            let kernScale = effectiveMode == .natural
+                ? (baseLetterGap / StrokeFont.letterSpacing)
+                : 1.0
+            var unitAdj = (OpticalKern.kern(a, b) * kernScale + outlineGap) * userLetterSpacing
+            if effectiveMode == .natural, let prevGlyph, let nextGlyph,
+               let minGap = minSharedBandGap(prev: prevGlyph, next: nextGlyph) {
+                let effectiveGap = minGap + baseLetterGap * userLetterSpacing + unitAdj
+                if effectiveGap < 0.025 {
+                    unitAdj += (0.025 - effectiveGap)
+                }
+            }
+            return unitAdj * size
         }
 
-        func charsWidth<S: Sequence>(_ chars: S) -> CGFloat where S.Element == Character {
+        func charsWidth<S: Sequence>(_ chars: S, wordIndex: Int, startingLetterIndex: Int = 0) -> CGFloat where S.Element == Character {
             var total: CGFloat = 0
             var previous: Character?
+            var prevGlyph: PersonalGlyph?
+            var li = startingLetterIndex
             for ch in chars {
-                if let previous { total += pairAdjustment(previous, ch, size: xHeight) }
-                total += charAdvance(ch)
+                let currGlyph = effectiveMode == .natural
+                    ? resolveNaturalCharSlot(ch, wordIndex: wordIndex, letterIndex: li)?.glyph
+                    : nil
+                if let previous {
+                    total += pairAdjustment(previous, ch, size: xHeight,
+                                            prevGlyph: prevGlyph, nextGlyph: currGlyph)
+                }
+                total += charAdvance(ch, wordIndex: wordIndex, letterIndex: li)
                 previous = ch
+                prevGlyph = currGlyph
+                li += 1
             }
             return total
         }
 
-        // LINE TRUST: no per-word "evenness" rescale. Captures are line-true —
-        // the size the user wrote against the training guides is the size that
-        // renders. Pulling words toward a line median resized their writing.
+        func tokenWidth(_ token: Substring, wordIndex: Int) -> CGFloat {
+            if effectiveMode == .natural {
+                let trailing = trailingPunctuationCount(token)
+                if let hit = resolveNaturalWordSlot(String(token), wordIndex: wordIndex) {
+                    let gap = (hit.source == .exact && trailing == 0) ? 0 : baseLetterGap * userLetterSpacing
+                    return (hit.glyph.width + gap) * xHeight
+                }
+                let core = token.dropLast(trailing)
+                if trailing > 0, let hit = resolveNaturalWordSlot(String(core), wordIndex: wordIndex) {
+                    let coreW = (hit.glyph.width + baseLetterGap * userLetterSpacing) * xHeight
+                    return coreW + charsWidth(token.suffix(trailing), wordIndex: wordIndex, startingLetterIndex: 0)
+                }
+                return charsWidth(token, wordIndex: wordIndex, startingLetterIndex: 0)
+            }
 
-        func tokenWidth(_ token: Substring) -> CGFloat {
-            if useUserHand, let a = store.wordAdvance(String(token), size: xHeight, allowSynthesis: allowSynthesis) {
-                return spacedAdvance(a, size: xHeight)
-            }
             let trailing = trailingPunctuationCount(token)
-            let core = token.dropLast(trailing)
-            if useUserHand, trailing > 0, let a = store.wordAdvance(String(core), size: xHeight, allowSynthesis: allowSynthesis) {
-                return spacedAdvance(a, size: xHeight) + charsWidth(token.suffix(trailing))
+            if useUserHand, trailing == 0,
+               let a = store.wordAdvance(String(token), size: xHeight,
+                                         allowSynthesis: effectiveAllowSynthesis,
+                                         includeTrailingGap: false) {
+                return store.hasWord(String(token)) ? a : spacedAdvance(a, size: xHeight)
             }
-            return charsWidth(token)
+            if useUserHand, trailing > 0 {
+                if let a = store.wordAdvance(String(token), size: xHeight,
+                                             allowSynthesis: effectiveAllowSynthesis,
+                                             includeTrailingGap: false) {
+                    return store.hasWord(String(token)) ? a : spacedAdvance(a, size: xHeight)
+                }
+                let core = token.dropLast(trailing)
+                if let a = store.wordAdvance(String(core), size: xHeight,
+                                             allowSynthesis: effectiveAllowSynthesis,
+                                             includeTrailingGap: true) {
+                    return spacedAdvance(a, size: xHeight)
+                        + charsWidth(token.suffix(trailing), wordIndex: wordIndex, startingLetterIndex: 0)
+                }
+            }
+            return charsWidth(token, wordIndex: wordIndex, startingLetterIndex: 0)
         }
 
         var strokes: [InkStroke] = []
         var penX = origin.x
         var baseY = origin.y
-        // The hand naturally drifts up and down as it crosses the page.
-        // Mean-reverting (Ornstein–Uhlenbeck) processes read as human:
-        // slow wander that keeps returning to the ruled line, never a
-        // runaway walk. Size breathes the same way (±3%) — nobody writes
-        // every word at exactly the same height.
         var drift: CGFloat = 0
         var sizeDrift: CGFloat = 0
         let lineAdvance = lineGap * max(1, ceil(xHeight * 2.4
             * CGFloat(settings.lineSpacingScale) / lineGap))
-        let profile = store.profile
         let spaceAdvance = (useUserHand
             ? max(0.3, profile.wordGapUnits) * xHeight
             : advance(" ", size: xHeight)) * (useUserHand ? style.spacingScale : 1)
@@ -436,29 +596,95 @@ enum StrokeFont {
         var lastExitTail: [CGPoint] = []
         var lastExitWidth: CGFloat = 0
         var lastEmitted: Character?
+        var lastNaturalGlyph: PersonalGlyph?
         var lastLetterPoints: [CGPoint] = []
         var wordIndex = 0
         var letterIndex = 0
 
         func emitChar(_ ch: Character, at y: CGFloat, size: CGFloat) {
-            // Optical pair kerning: even out the visual ink gap.
+            let naturalSlot = effectiveMode == .natural
+                ? resolveNaturalCharSlot(ch, wordIndex: wordIndex, letterIndex: letterIndex)
+                : nil
+
+            // Optical pair kerning (+ non-overlap guard in natural mode).
             if let prev = lastEmitted {
-                penX += pairAdjustment(prev, ch, size: size)
+                penX += pairAdjustment(prev, ch, size: size,
+                                       prevGlyph: lastNaturalGlyph,
+                                       nextGlyph: naturalSlot?.glyph)
             }
-            if useUserHand,
-               let r = store.inkStrokes(for: ch, originX: penX, baselineY: y,
-                                        size: size, messiness: effectiveMess) {
+
+            if effectiveMode == .natural, let slot = naturalSlot {
+                let seed = slotSeed(wordIndex: wordIndex, letterIndex: letterIndex)
+                let r = store.composeResolved(
+                    slot.glyph,
+                    source: slot.source,
+                    confidence: slot.confidence,
+                    originX: penX,
+                    baselineY: y,
+                    size: size,
+                    messiness: effectiveMess,
+                    includeTrailingGap: true,
+                    seed: seed
+                )
                 var s = r.strokes
 
-                // LigatureEngine decides the join: the user's measured
-                // per-pair habits (does THIS hand connect "th"?), hard rules
-                // (no joins to/from caps or punctuation), and a collision
-                // guard. StyleRL joinBias still nudges the overall appetite.
-                if allowSynthesis, let prevCh = lastEmitted,
+                if let prevCh = lastEmitted,
                    let exit = lastExit,
                    LigatureEngine.shared.shouldJoin(
                        from: prevCh, to: ch,
-                       connectedness: profile.connectedness + style.joinBias),
+                       connectedness: profile.connectedness + style.joinBias,
+                       deterministic: effectiveMess == 0),
+                   let entryIdx = s.firstIndex(where: { !$0.isDot && $0.points.count > 1 }),
+                   let entry = s[entryIdx].points.first {
+                    let dx = entry.x - exit.x
+                    if dx > -size * 0.12 && dx < size * 0.75 {
+                        let cw = max(1.1, (lastExitWidth > 0 ? lastExitWidth : size * 0.11) * 0.75)
+                        let obstacles = lastLetterPoints + s.flatMap { $0.points }
+                        let tail = lastExitTail.isEmpty ? [exit] : lastExitTail
+                        let head = Array(s[entryIdx].points.prefix(5))
+                        if var connector = LigatureEngine.shared.joiner(
+                                fromTail: tail, toHead: head, pair: (prevCh, ch),
+                                size: size, baselineY: y, inkWidth: cw,
+                                obstacles: obstacles,
+                                deterministic: effectiveMess == 0) {
+                            connector.wordIndex = wordIndex
+                            connector.letterIndex = letterIndex
+                            connector.source = .letters
+                            connector.confidence = 0.85
+                            strokes.append(connector)
+                            s[entryIdx].pauseBefore = 0
+                        }
+                    }
+                }
+
+                for i in s.indices {
+                    s[i].wordIndex = wordIndex
+                    s[i].letterIndex = letterIndex
+                    s[i].isWordStart = letterIndex == 0 && i == s.startIndex
+                }
+                strokes.append(contentsOf: s)
+                penX += (slot.glyph.width + baseLetterGap * userLetterSpacing) * size
+                lastLetterPoints = s.flatMap { $0.points }
+                if let tail = s.last(where: { !$0.isDot && $0.points.count > 1 }) {
+                    lastExit = tail.points.last
+                    lastExitTail = Array(tail.points.suffix(5))
+                    lastExitWidth = tail.widths?.last ?? 0
+                } else {
+                    lastExit = nil
+                    lastExitTail = []
+                }
+                lastNaturalGlyph = slot.glyph
+            } else if useUserHand,
+                      let r = store.inkStrokes(for: ch, originX: penX, baselineY: y,
+                                               size: size, messiness: effectiveMess) {
+                var s = r.strokes
+
+                if effectiveAllowSynthesis, let prevCh = lastEmitted,
+                   let exit = lastExit,
+                   LigatureEngine.shared.shouldJoin(
+                       from: prevCh, to: ch,
+                       connectedness: profile.connectedness + style.joinBias,
+                       deterministic: effectiveMess == 0),
                    let entryIdx = s.firstIndex(where: { !$0.isDot && $0.points.count > 1 }),
                    s[entryIdx].points.first != nil {
                     let cw = max(1.1, (lastExitWidth > 0 ? lastExitWidth : size * 0.11) * 0.75)
@@ -468,7 +694,8 @@ enum StrokeFont {
                     if let connector = LigatureEngine.shared.joiner(
                             fromTail: tail, toHead: head, pair: (prevCh, ch),
                             size: size, baselineY: y, inkWidth: cw,
-                            obstacles: obstacles) {
+                            obstacles: obstacles,
+                            deterministic: effectiveMess == 0) {
                         strokes.append(connector)
                         s[entryIdx].pauseBefore = 0
                     }
@@ -490,6 +717,7 @@ enum StrokeFont {
                     lastExit = nil
                     lastExitTail = []
                 }
+                lastNaturalGlyph = nil
             } else {
                 let (s, adv) = inkStrokes(for: ch, originX: penX, baselineY: y,
                                           size: size, messiness: effectiveMess)
@@ -502,19 +730,21 @@ enum StrokeFont {
                     tagged[i].confidence = 0
                 }
                 strokes.append(contentsOf: tagged)
-                penX += spacedAdvance(adv, size: size)
+                if effectiveMode == .natural {
+                    penX += (glyph(for: ch).width + baseLetterGap * userLetterSpacing) * size
+                } else {
+                    penX += spacedAdvance(adv, size: size)
+                }
                 lastExit = nil
                 lastExitTail = []
                 lastLetterPoints = []
+                lastNaturalGlyph = nil
             }
             lastEmitted = ch
             letterIndex += 1
         }
 
         var clipped = false
-        // Explicit newlines force a line break — math replies use one step
-        // per line ("3x = 12\nx = 4\nAns: x = 4"), so line structure is
-        // meaning, not just wrapping.
         var tokens: [Substring] = []
         let lineBreakToken: Substring = "\n"
         for (li, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
@@ -529,11 +759,12 @@ enum StrokeFont {
                 lastExit = nil
                 lastExitTail = []
                 lastEmitted = nil
+                lastNaturalGlyph = nil
                 lastLetterPoints = []
                 if baseY > maxY { clipped = true; break }
                 continue
             }
-            let w = tokenWidth(token)
+            let w = tokenWidth(token, wordIndex: wordIndex)
             if penX + w > maxX, penX > origin.x {
                 penX = origin.x
                 baseY += lineAdvance
@@ -541,8 +772,6 @@ enum StrokeFont {
             }
             if baseY > maxY { clipped = true; break }
 
-            // Gentle per-WORD drift only (not per letter). Keeps life without
-            // the "ransom note baseline" look from uneven letter samples.
             let driftAmp = effectiveMess * style.driftScale
             drift = drift * 0.86
                 + CGFloat.random(in: -1...1) * driftAmp * xHeight * 0.035
@@ -555,31 +784,87 @@ enum StrokeFont {
             lastExit = nil
             lastExitTail = []
             lastEmitted = nil
+            lastNaturalGlyph = nil
             lastLetterPoints = []
             letterIndex = 0
 
             var handled = false
-            if useUserHand {
+            if effectiveMode == .natural {
+                let trailing = trailingPunctuationCount(token)
+                if let hit = resolveNaturalWordSlot(String(token), wordIndex: wordIndex) {
+                    let seed = slotSeed(wordIndex: wordIndex, letterIndex: 0)
+                    let conf: CGFloat = hit.source == .exact ? 1 : (hit.source == .fragments ? 0.82 : 0.66)
+                    let r = store.composeResolved(
+                        hit.glyph,
+                        source: hit.source,
+                        confidence: conf,
+                        originX: penX,
+                        baselineY: y,
+                        size: wordSize,
+                        messiness: effectiveMess,
+                        includeTrailingGap: trailing > 0,
+                        seed: seed
+                    )
+                    var tagged = r.strokes
+                    for i in tagged.indices {
+                        tagged[i].wordIndex = wordIndex
+                        tagged[i].isWordStart = i == tagged.startIndex
+                    }
+                    strokes.append(contentsOf: tagged)
+                    let gap = (hit.source == .exact && trailing == 0) ? 0 : baseLetterGap * userLetterSpacing
+                    penX += (hit.glyph.width + gap) * wordSize
+                    handled = true
+                } else if trailing > 0 {
+                    let core = token.dropLast(trailing)
+                    if let hit = resolveNaturalWordSlot(String(core), wordIndex: wordIndex) {
+                        let seed = slotSeed(wordIndex: wordIndex, letterIndex: 0)
+                        let conf: CGFloat = hit.source == .exact ? 1 : (hit.source == .fragments ? 0.82 : 0.66)
+                        let r = store.composeResolved(
+                            hit.glyph,
+                            source: hit.source,
+                            confidence: conf,
+                            originX: penX,
+                            baselineY: y,
+                            size: wordSize,
+                            messiness: effectiveMess,
+                            includeTrailingGap: true,
+                            seed: seed
+                        )
+                        var tagged = r.strokes
+                        for i in tagged.indices {
+                            tagged[i].wordIndex = wordIndex
+                            tagged[i].isWordStart = i == tagged.startIndex
+                        }
+                        strokes.append(contentsOf: tagged)
+                        penX += (hit.glyph.width + baseLetterGap * userLetterSpacing) * wordSize
+                        for ch in token.suffix(trailing) { emitChar(ch, at: y, size: wordSize) }
+                        handled = true
+                    }
+                }
+            } else if useUserHand {
+                let trailing = trailingPunctuationCount(token)
                 if let (s, adv) = store.inkStrokes(forWord: String(token), originX: penX,
                                                    baselineY: y, size: wordSize,
                                                    messiness: effectiveMess,
-                                                   allowSynthesis: allowSynthesis) {
+                                                   allowSynthesis: effectiveAllowSynthesis,
+                                                   includeTrailingGap: false) {
                     var tagged = s
                     for i in tagged.indices {
                         tagged[i].wordIndex = wordIndex
                         tagged[i].isWordStart = i == tagged.startIndex
                     }
                     strokes.append(contentsOf: tagged)
-                    penX += spacedAdvance(adv, size: wordSize)
+                    let isExactWhole = tagged.first?.source == .exact && trailing == 0
+                    penX += isExactWhole ? adv : spacedAdvance(adv, size: wordSize)
                     handled = true
                 } else {
-                    let trailing = trailingPunctuationCount(token)
                     let core = token.dropLast(trailing)
                     if trailing > 0,
                        let (s, adv) = store.inkStrokes(forWord: String(core), originX: penX,
                                                        baselineY: y, size: wordSize,
                                                        messiness: effectiveMess,
-                                                       allowSynthesis: allowSynthesis) {
+                                                       allowSynthesis: effectiveAllowSynthesis,
+                                                       includeTrailingGap: true) {
                         var tagged = s
                         for i in tagged.indices {
                             tagged[i].wordIndex = wordIndex
@@ -593,7 +878,16 @@ enum StrokeFont {
                 }
             }
             if !handled {
-                for ch in token { emitChar(ch, at: y, size: wordSize) }
+                for ch in token {
+                    let waveY: CGFloat
+                    if effectiveMode == .natural && effectiveMess > 0 {
+                        let phase = CGFloat(wordIndex) * 1.7 + CGFloat(letterIndex) * 0.85
+                        waveY = y + sin(phase) * 0.022 * wordSize * effectiveMess
+                    } else {
+                        waveY = y
+                    }
+                    emitChar(ch, at: waveY, size: wordSize)
+                }
             }
             penX += spaceAdvance
             wordIndex += 1

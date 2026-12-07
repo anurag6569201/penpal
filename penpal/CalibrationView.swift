@@ -163,6 +163,103 @@ struct GuidedCanvas: UIViewRepresentable {
     }
 }
 
+// MARK: - Multi-line college-ruled paper canvas (Quick Capture)
+
+final class GuidedPaperCanvasView: UIView {
+
+    let canvas = PKCanvasView()
+
+    static let xHeight: CGFloat = 20
+    static let lineSpacing: CGFloat = 68
+    static let firstBaselineY: CGFloat = 52
+
+    var lineCount: Int = 2 {
+        didSet {
+            guard oldValue != lineCount else { return }
+            invalidateIntrinsicContentSize()
+            setNeedsDisplay()
+        }
+    }
+
+    var lineBaselines: [CGFloat] {
+        (0..<max(1, lineCount)).map { Self.firstBaselineY + CGFloat($0) * Self.lineSpacing }
+    }
+
+    static func preferredHeight(for lineCount: Int) -> CGFloat {
+        firstBaselineY + CGFloat(max(1, lineCount) - 1) * lineSpacing + 30
+    }
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: Self.preferredHeight(for: lineCount))
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(Pen.paperRaised)
+        layer.cornerRadius = 14
+        layer.masksToBounds = true
+        canvas.backgroundColor = .clear
+        canvas.isOpaque = false
+        canvas.drawingPolicy = HandwritingSettings.shared.pencilOnly ? .pencilOnly : .default
+        canvas.tool = PKInkingTool(.pen, color: .label, width: 1.2)
+        addSubview(canvas)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        canvas.frame = bounds
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+
+        func ruleLine(_ y: CGFloat, color: UIColor, dashed: Bool, alpha: CGFloat, width: CGFloat) {
+            ctx.setStrokeColor(color.withAlphaComponent(alpha).cgColor)
+            ctx.setLineWidth(width)
+            ctx.setLineDash(phase: 0, lengths: dashed ? [4, 4] : [])
+            ctx.move(to: CGPoint(x: 16, y: y))
+            ctx.addLine(to: CGPoint(x: bounds.width - 16, y: y))
+            ctx.strokePath()
+        }
+
+        for baseY in lineBaselines {
+            ruleLine(baseY - Self.xHeight * 1.65, color: .systemIndigo, dashed: true, alpha: 0.22, width: 1.0)
+            ruleLine(baseY - Self.xHeight, color: .systemTeal, dashed: true, alpha: 0.55, width: 1.2)
+            ruleLine(baseY, color: .systemBlue, dashed: false, alpha: 0.72, width: 1.5)
+            ruleLine(baseY + Self.xHeight * 0.60, color: .systemGray, dashed: true, alpha: 0.20, width: 1.0)
+        }
+    }
+}
+
+final class GuidedPaperCanvasProxy {
+    weak var view: GuidedPaperCanvasView?
+
+    var strokes: [PKStroke] { view?.canvas.drawing.strokes ?? [] }
+    var lineBaselines: [CGFloat] { view?.lineBaselines ?? [] }
+
+    func clear() { view?.canvas.drawing = PKDrawing() }
+}
+
+struct GuidedPaperCanvas: UIViewRepresentable {
+    let proxy: GuidedPaperCanvasProxy
+    var lineCount: Int = 2
+
+    func makeUIView(context: Context) -> GuidedPaperCanvasView {
+        let v = GuidedPaperCanvasView()
+        v.lineCount = lineCount
+        proxy.view = v
+        return v
+    }
+
+    func updateUIView(_ view: GuidedPaperCanvasView, context: Context) {
+        view.canvas.drawingPolicy = HandwritingSettings.shared.pencilOnly ? .pencilOnly : .default
+        if view.lineCount != lineCount { view.lineCount = lineCount }
+    }
+}
+
 // MARK: - Sample preview
 
 struct GlyphPreview: View {
@@ -277,12 +374,25 @@ struct CalibrationView: View {
     var onTourSkip: () -> Void = {}
 
     private enum TrainMode: String, CaseIterable, Identifiable {
+        case quick = "Quick"
         case letters = "Letters"
         case words = "Words"
         case joins = "Joins"
         case math = "Math"
         case marks = "Marks"
         var id: String { rawValue }
+    }
+
+    init(
+        tourMode: Bool = false,
+        onTourContinue: @escaping () -> Void = {},
+        onTourSkip: @escaping () -> Void = {}
+    ) {
+        self.tourMode = tourMode
+        self.onTourContinue = onTourContinue
+        self.onTourSkip = onTourSkip
+        let initialMode: TrainMode = PersonalFontStore.shared.trainedWords.count < 10 ? .quick : .letters
+        _trainMode = State(initialValue: initialMode)
     }
 
     /// Designed so every letter a–z appears in AT LEAST TWO words. Shared
@@ -316,6 +426,11 @@ struct CalibrationView: View {
     static let markChars: [Character] = Array(".,!?':;-()\"")
 
     @State private var proxy = GuidedCanvasProxy()
+    @State private var quickProxy = GuidedPaperCanvasProxy()
+    @State private var quickPromptIndex = 0
+    @State private var quickFeedback = ""
+    @State private var quickFeedbackIsWarning = false
+    @State private var isHarvestingQuick = false
     @State private var refresh = 0
     @State private var customInput = ""
     @State private var autoAdvance = true
@@ -324,7 +439,7 @@ struct CalibrationView: View {
     @State private var saveIsWarning = false
     @State private var showTips = false
     @State private var showTargetPicker = false
-    @State private var trainMode: TrainMode = .letters
+    @State private var trainMode: TrainMode
     @State private var autoAdvanceTask: Task<Void, Never>?
 
     @State private var extraChars: [Character] =
@@ -341,6 +456,7 @@ struct CalibrationView: View {
 
     private var targetKindLabel: String {
         switch trainMode {
+        case .quick: "sentence"
         case .words: "word"
         case .letters: "letter"
         case .joins: "join"
@@ -351,6 +467,7 @@ struct CalibrationView: View {
 
     private func targets(for mode: TrainMode) -> [String] {
         switch mode {
+        case .quick: return []
         case .words: return Self.essentialWords + extraWords
         case .letters: return (Self.letterChars + extraChars).map(String.init)
         case .joins: return Self.essentialJoins
@@ -397,30 +514,40 @@ struct CalibrationView: View {
         return targets.filter { isTrained($0) }.count
     }
 
-    /// Essential coverage per tab — the finish line. Letters counts lowercase
-    /// a–z only (capitals are polish); Words and Joins count the designed
-    /// lists, not user extras.
+    /// Essential coverage per tab — reflects trained and harvested units from
+    /// all sources (Quick Capture, manual training, and passive canvas notes).
     private func essentialProgress(for mode: TrainMode) -> (done: Int, total: Int) {
         _ = refresh
+        let store = PersonalFontStore.shared
         switch mode {
+        case .quick:
+            let totalTrained = store.trainedWords.count
+            return (min(15, totalTrained), 15)
         case .words:
-            return (Self.essentialWords.filter { isTrained($0) }.count,
-                    Self.essentialWords.count)
+            let count = max(Self.essentialWords.filter { isTrained($0) }.count,
+                            store.trainedWords.count)
+            return (count, Self.essentialWords.count)
         case .joins:
-            return (Self.essentialJoins.filter { isTrained($0) }.count,
-                    Self.essentialJoins.count)
+            let harvestedJoins = Self.essentialJoins.filter { join in
+                isTrained(join)
+                    || (store.profile.connectedness > 0.2
+                        && store.trainedWords.contains { $0.contains(join) })
+            }.count
+            return (harvestedJoins, Self.essentialJoins.count)
         case .letters:
             let lower = "abcdefghijklmnopqrstuvwxyz"
-            return (lower.filter {
-                PersonalFontStore.shared.variantCount(forChar: $0) > 0
-            }.count, 26)
+            let count = lower.filter { ch in
+                store.variantCount(forChar: ch) > 0
+                    || FragmentBank.shared.coverage(of: String(ch)) >= 1.0
+            }.count
+            return (count, 26)
         case .math:
             return (Self.mathChars.filter {
-                PersonalFontStore.shared.variantCount(forChar: $0) > 0
+                store.variantCount(forChar: $0) > 0
             }.count, Self.mathChars.count)
         case .marks:
             return (Self.markChars.filter {
-                PersonalFontStore.shared.variantCount(forChar: $0) > 0
+                store.variantCount(forChar: $0) > 0
             }.count, Self.markChars.count)
         }
     }
@@ -431,7 +558,7 @@ struct CalibrationView: View {
                 if tourMode {
                     TourSheetBanner(
                         title: "Handwriting training",
-                        message: "Try one sample if you like. Letters, words, joins, maths symbols, and punctuation teach Penpal how your own hand moves.",
+                        message: "Try a quick sentence, or switch to Letters, Words, Joins, Math, and Marks to teach Penpal individual shapes.",
                         onContinue: onTourContinue,
                         onSkip: onTourSkip
                     )
@@ -450,11 +577,13 @@ struct CalibrationView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     HStack(spacing: 6) {
-                        Toggle(isOn: $autoAdvance) {
-                            Text("Auto-next")
+                        if trainMode != .quick {
+                            Toggle(isOn: $autoAdvance) {
+                                Text("Auto-next")
+                            }
+                            .toggleStyle(.button)
+                            .font(.caption)
                         }
-                        .toggleStyle(.button)
-                        .font(.caption)
 
                         Button {
                             withAnimation { showTips.toggle() }
@@ -476,6 +605,9 @@ struct CalibrationView: View {
             .sheet(isPresented: $showTargetPicker) {
                 targetPickerSheet
             }
+            .onReceive(NotificationCenter.default.publisher(for: .personalFontDidChange)) { _ in
+                refresh += 1
+            }
         }
     }
 
@@ -488,12 +620,12 @@ struct CalibrationView: View {
             Label("For the best echo of your hand", systemImage: "lightbulb")
                 .font(.caption.weight(.semibold))
             Group {
-                Text("• Start with lowercase letters so Penpal can write new words in your hand")
+                Text("• Start with Quick Capture to learn letters, words, and natural joins in 3 short prompts")
                 Text("• Sit letters on the solid blue line")
                 Text("• Letter bodies reach the dashed teal line")
                 Text("• Keep the same size across all samples")
                 Text("• Write at your natural speed — timing is captured too")
-                Text("• Use your real spacing between letters in words")
+                Text("• Use your real spacing between letters and words")
             }
             .font(.caption2)
             .foregroundStyle(Pen.inkFaded)
@@ -504,26 +636,218 @@ struct CalibrationView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
+    private var modeSelector: some View {
+        ScrollViewReader { scrollProxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(TrainMode.allCases) { mode in
+                        let selected = trainMode == mode
+                        Button {
+                            withAnimation(Pen.spring) {
+                                trainMode = mode
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if mode == .quick {
+                                    Image(systemName: "sparkles")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                Text(mode.rawValue)
+                                    .font(.subheadline.weight(selected ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 34)
+                            .background(selected ? Pen.inkAccent : Pen.paperRaised)
+                            .foregroundStyle(selected ? Pen.onAccent : Pen.inkPrimary)
+                            .clipShape(Capsule())
+                            .overlay {
+                                Capsule().stroke(
+                                    selected ? Color.clear : Pen.hairline,
+                                    lineWidth: 1
+                                )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .id(mode)
+                        .accessibilityAddTraits(selected ? [.isSelected] : [])
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .onChange(of: trainMode) { _, newMode in
+                withAnimation(Pen.spring) {
+                    scrollProxy.scrollTo(newMode, anchor: .center)
+                }
+            }
+        }
+    }
+
     private var unitTrainer: some View {
         VStack(spacing: 10) {
             if showTips { tipsCard }
 
-            Picker("Train", selection: $trainMode) {
-                ForEach(TrainMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
+            modeSelector
+                .onChange(of: trainMode) { _, newMode in
+                    guard newMode != .quick else { return }
+                    // Land on the first target still missing a sample.
+                    let t = targets
+                    if let first = t.first(where: { !isTrained($0) }) ?? t.first {
+                        selectTarget(first)
+                    }
                 }
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: trainMode) { _, _ in
-                // Land on the first target still missing a sample.
-                let t = targets
-                if let first = t.first(where: { !isTrained($0) }) ?? t.first {
-                    selectTarget(first)
-                }
-            }
 
             essentialsBar
 
+            if trainMode == .quick {
+                quickCaptureTrainer
+            } else {
+                manualTrainerContent
+            }
+        }
+    }
+
+    private var quickCaptureTrainer: some View {
+        let prompts = QuickCapturePrompt.all
+        let prompt = prompts[quickPromptIndex % prompts.count]
+
+        return VStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(prompt.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Pen.inkPrimary)
+                    Spacer()
+                    Text("\(quickPromptIndex + 1) of \(prompts.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Pen.inkFaded)
+                }
+                Text(prompt.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(Pen.inkFaded)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(prompt.lines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 19, weight: .medium, design: .rounded))
+                            .foregroundStyle(Pen.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Pen.paperRaised)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Pen.hairline, lineWidth: 1)
+                }
+            }
+
+            GuidedPaperCanvas(proxy: quickProxy, lineCount: prompt.lines.count)
+                .frame(height: GuidedPaperCanvasView.preferredHeight(for: prompt.lines.count))
+                .overlay(alignment: .topTrailing) {
+                    if !quickFeedback.isEmpty {
+                        Text(quickFeedback)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                quickFeedbackIsWarning
+                                    ? Pen.inkCaution.opacity(0.92)
+                                    : Pen.inkPositive.opacity(0.92),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(.white)
+                            .padding(8)
+                            .transition(.opacity)
+                    }
+                }
+
+            HStack(spacing: 10) {
+                Button("Clear") {
+                    quickProxy.clear()
+                    withAnimation { quickFeedback = "" }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isHarvestingQuick)
+
+                Button("Skip") {
+                    quickProxy.clear()
+                    withAnimation {
+                        quickFeedback = ""
+                        quickPromptIndex = (quickPromptIndex + 1) % prompts.count
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(isHarvestingQuick)
+
+                Button {
+                    saveQuickCapture()
+                } label: {
+                    if isHarvestingQuick {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("Save & Next", systemImage: "square.and.arrow.down")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isHarvestingQuick)
+
+                Spacer(minLength: 0)
+            }
+
+            HStack {
+                Text(PersonalFontStore.shared.trainingSummary)
+                    .font(.caption2)
+                    .foregroundStyle(Pen.inkFaded)
+                Spacer()
+            }
+        }
+    }
+
+    private func saveQuickCapture() {
+        let strokes = quickProxy.strokes
+        guard !strokes.isEmpty else {
+            quickFeedback = "Write the lines above first"
+            quickFeedbackIsWarning = true
+            return
+        }
+        let prompts = QuickCapturePrompt.all
+        let prompt = prompts[quickPromptIndex % prompts.count]
+        let baselines = quickProxy.lineBaselines
+
+        isHarvestingQuick = true
+        Task { @MainActor in
+            let recognized = await InkRecognizer.recognizeWords(strokes: strokes)
+            let summary = QuickCaptureTrainer.harvest(
+                strokes: strokes,
+                promptText: prompt.fullText,
+                lineBaselines: baselines,
+                xHeightHint: GuidedPaperCanvasView.xHeight,
+                recognizedWords: recognized,
+                store: PersonalFontStore.shared
+            )
+            isHarvestingQuick = false
+            refresh += 1
+
+            let learnedAnything = summary.wordsSaved > 0
+                || summary.charsSaved > 0
+                || summary.connectorsAdded > 0
+            if learnedAnything {
+                quickFeedback = "Learned \(summary.wordsSaved) words, \(summary.charsSaved) letters, \(summary.connectorsAdded) joins"
+                quickFeedbackIsWarning = false
+                quickProxy.clear()
+                quickPromptIndex = (quickPromptIndex + 1) % prompts.count
+            } else {
+                quickFeedback = "Couldn't align cleanly — write along the blue lines"
+                quickFeedbackIsWarning = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var manualTrainerContent: some View {
             if let caption = modeCaption {
                 Text(caption)
                     .font(.caption)
@@ -626,8 +950,6 @@ struct CalibrationView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(samples > 0 ? Pen.inkPositive : Pen.inkFaded)
             }
-
-        }
     }
 
     /// Always-visible finish line: WHAT KIND of data is still missing, not
@@ -642,7 +964,9 @@ struct CalibrationView: View {
                     HStack(spacing: 3) {
                         Image(systemName: complete ? "checkmark.circle.fill" : "circle.dashed")
                             .font(.caption2)
-                        Text("\(mode.rawValue) \(p.done)/\(p.total)")
+                        Text(p.done > p.total
+                             ? "\(mode.rawValue) \(p.done)"
+                             : "\(mode.rawValue) \(p.done)/\(p.total)")
                             .font(.caption2.monospacedDigit())
                     }
                     .foregroundStyle(complete ? Pen.inkPositive : Pen.inkFaded)
@@ -655,6 +979,8 @@ struct CalibrationView: View {
 
     private var modeCaption: String? {
         switch trainMode {
+        case .quick:
+            return nil
         case .words:
             return "Capture common words exactly as you write them. These samples are replayed as whole words; train Letters too so new words can use your shapes."
         case .letters:
@@ -670,6 +996,7 @@ struct CalibrationView: View {
 
     private var targetPickerTitle: String {
         switch trainMode {
+        case .quick: "Quick Capture"
         case .words: "Choose a Word"
         case .letters: "Choose a Letter"
         case .joins: "Choose a Join"

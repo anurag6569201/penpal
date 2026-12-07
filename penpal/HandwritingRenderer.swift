@@ -1152,15 +1152,24 @@ final class HandwritingRenderer: UIView {
         let strength = min(1, max(0, amount))
         let seg = 6   // subdivisions per original segment
         let n = src.count
-        let w = stroke.widths
-        let t = stroke.pointTimes
+        let w = stroke.widths?.count == n ? stroke.widths : nil
+        let t = stroke.pointTimes?.count == n ? stroke.pointTimes : nil
+        let f = stroke.forces?.count == n ? stroke.forces : nil
+        let alt = stroke.altitudes?.count == n ? stroke.altitudes : nil
+        let az = stroke.azimuths?.count == n ? stroke.azimuths : nil
         func at(_ i: Int) -> CGPoint { src[min(max(i, 0), n - 1)] }
         func wAt(_ i: Int) -> CGFloat { w?[min(max(i, 0), n - 1)] ?? 0 }
         func tAt(_ i: Int) -> Double { t?[min(max(i, 0), n - 1)] ?? 0 }
+        func fAt(_ i: Int) -> CGFloat { f?[min(max(i, 0), n - 1)] ?? 1 }
+        func altAt(_ i: Int) -> CGFloat { alt?[min(max(i, 0), n - 1)] ?? (.pi / 2) }
+        func azAt(_ i: Int) -> CGFloat { az?[min(max(i, 0), n - 1)] ?? 0 }
 
         var outP: [CGPoint] = []
         var outW: [CGFloat] = []
         var outT: [Double] = []
+        var outF: [CGFloat] = []
+        var outAlt: [CGFloat] = []
+        var outAz: [CGFloat] = []
         outP.reserveCapacity((n - 1) * seg + 1)
 
         for i in 0..<(n - 1) {
@@ -1176,19 +1185,25 @@ final class HandwritingRenderer: UIView {
                                     y: chordY + (curve.y - chordY) * strength))
                 outW.append(wAt(i) + (wAt(i + 1) - wAt(i)) * u)
                 outT.append(tAt(i) + (tAt(i + 1) - tAt(i)) * Double(u))
+                outF.append(fAt(i) + (fAt(i + 1) - fAt(i)) * u)
+                outAlt.append(altAt(i) + (altAt(i + 1) - altAt(i)) * u)
+                outAz.append(azAt(i) + (azAt(i + 1) - azAt(i)) * u)
             }
         }
-        outP.append(at(n - 1)); outW.append(wAt(n - 1)); outT.append(tAt(n - 1))
+        outP.append(at(n - 1))
+        outW.append(wAt(n - 1))
+        outT.append(tAt(n - 1))
+        outF.append(fAt(n - 1))
+        outAlt.append(altAt(n - 1))
+        outAz.append(azAt(n - 1))
 
         var result = stroke
         result.points = outP
         result.widths = (w != nil) ? outW : nil
         result.pointTimes = (t != nil) ? outT : nil
-        // These per-point channels aren't used for drawing; drop them so they
-        // never look mismatched to a downstream consumer of the resampled copy.
-        result.forces = nil
-        result.altitudes = nil
-        result.azimuths = nil
+        result.forces = (f != nil) ? outF : nil
+        result.altitudes = (alt != nil) ? outAlt : nil
+        result.azimuths = (az != nil) ? outAz : nil
         return result
     }
 

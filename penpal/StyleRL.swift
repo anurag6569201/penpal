@@ -61,6 +61,8 @@ struct HandFeatures: Codable {
 
     static func extract(from g: PersonalGlyph, letterCount: Int = 1) -> HandFeatures {
         var slants: [CGFloat] = []
+        var slantSignedDx: CGFloat = 0
+        var slantVertWeight: CGFloat = 0
         var pressures: [CGFloat] = []
         var speeds: [CGFloat] = []
         var curves: [CGFloat] = []
@@ -70,7 +72,12 @@ struct HandFeatures: Codable {
 
         for (i, pts) in g.strokes.enumerated() {
             if pts.count >= 2 {
-                slants.append(Self.slant(pts))
+                let (sdx, vw) = Self.slantComponents(pts)
+                slantSignedDx += sdx
+                slantVertWeight += vw
+                if vw >= 0.14 {
+                    slants.append(min(0.85, max(-0.85, sdx / vw)))
+                }
                 curves.append(Self.curvatureEnergy(pts))
                 if let durs = g.durations, i < durs.count, durs[i] > 0.02 {
                     speeds.append(Self.pathLength(pts) / CGFloat(durs[i]))
@@ -98,12 +105,15 @@ struct HandFeatures: Codable {
             }
         }
 
+        let slantMean: CGFloat = slantVertWeight > 0.05
+            ? min(0.85, max(-0.85, slantSignedDx / slantVertWeight))
+            : 0
         let pMean = Self.mean(pressures) ?? 0.12
         let pStd = Self.std(pressures) ?? 0
         let letters = max(1, CGFloat(letterCount))
 
         return HandFeatures(
-            slantMean: Self.mean(slants) ?? 0,
+            slantMean: slantMean,
             slantStd: Self.std(slants) ?? 0,
             pressureMean: pMean,
             pressureCV: pMean > 1e-4 ? pStd / pMean : 0,
@@ -122,6 +132,8 @@ struct HandFeatures: Codable {
     static func extract(from strokes: [InkStroke], xHeight: CGFloat, letterCount: Int) -> HandFeatures {
         guard xHeight > 1 else { return HandFeatures() }
         var slants: [CGFloat] = []
+        var slantSignedDx: CGFloat = 0
+        var slantVertWeight: CGFloat = 0
         var pressures: [CGFloat] = []
         var speeds: [CGFloat] = []
         var curves: [CGFloat] = []
@@ -139,7 +151,12 @@ struct HandFeatures: Codable {
                 minX = min(minX, p.x); maxX = max(maxX, p.x)
                 minY = min(minY, p.y); maxY = max(maxY, p.y)
             }
-            slants.append(Self.slant(pts))
+            let (sdx, vw) = Self.slantComponents(pts)
+            slantSignedDx += sdx
+            slantVertWeight += vw
+            if vw >= 0.14 {
+                slants.append(min(0.85, max(-0.85, sdx / vw)))
+            }
             curves.append(Self.curvatureEnergy(pts))
             if let d = s.duration, d > 0.02 {
                 speeds.append(Self.pathLength(pts) / CGFloat(d))
@@ -164,6 +181,9 @@ struct HandFeatures: Codable {
             }
         }
 
+        let slantMean: CGFloat = slantVertWeight > 0.05
+            ? min(0.85, max(-0.85, slantSignedDx / slantVertWeight))
+            : 0
         let pMean = Self.mean(pressures) ?? 0.12
         let pStd = Self.std(pressures) ?? 0
         let letters = max(1, CGFloat(letterCount))
@@ -182,7 +202,7 @@ struct HandFeatures: Codable {
         }
 
         return HandFeatures(
-            slantMean: Self.mean(slants) ?? 0,
+            slantMean: slantMean,
             slantStd: Self.std(slants) ?? 0,
             pressureMean: pMean,
             pressureCV: pMean > 1e-4 ? pStd / pMean : 0,
@@ -207,18 +227,25 @@ struct HandFeatures: Codable {
         return max(1e-4, len)
     }
 
-    private static func slant(_ pts: [CGPoint]) -> CGFloat {
-        // dx / (|dy| + ε) along the stroke — positive leans right as it goes down.
+    private static func slantComponents(_ pts: [CGPoint]) -> (signedDx: CGFloat, vertWeight: CGFloat) {
+        // Signed vertical-weighted slope: in unit space (y grows UP), both
+        // upward (dx > 0, dy > 0) and downward (dx < 0, dy < 0) right-leaning
+        // strokes yield positive signedDx, matching StrokeFont and HandwritingInsights.
         var sum: CGFloat = 0
         var w: CGFloat = 0
         for i in 1..<pts.count {
             let dx = pts[i].x - pts[i - 1].x
             let dy = pts[i].y - pts[i - 1].y
             let weight = abs(dy)
-            sum += dx * weight
+            sum += (dy >= 0 ? dx : -dx)
             w += weight
         }
-        return w > 1e-4 ? sum / w : 0
+        return (sum, w)
+    }
+
+    private static func slant(_ pts: [CGPoint]) -> CGFloat {
+        let (sum, w) = slantComponents(pts)
+        return w > 1e-4 ? min(0.85, max(-0.85, sum / w)) : 0
     }
 
     private static func curvatureEnergy(_ pts: [CGPoint]) -> CGFloat {

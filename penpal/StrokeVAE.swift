@@ -278,10 +278,15 @@ final class StrokeVAE {
 
     static func packLetters(_ pairs: [(Character, PersonalGlyph)],
                             connectedness: CGFloat) -> PersonalGlyph? {
+        packLetters(pairs.map { (Optional($0.0), $0.1) }, connectedness: connectedness)
+    }
+
+    static func packLetters(_ pairs: [(Character?, PersonalGlyph)],
+                            connectedness: CGFloat) -> PersonalGlyph? {
         guard !pairs.isEmpty else { return nil }
         // Seat every letter on the same baseline before concatenating —
         // this kills the "some letters float" look from uneven training.
-        let aligned: [(Character, PersonalGlyph)] = pairs.map { ch, g in
+        let aligned: [(Character?, PersonalGlyph)] = pairs.map { ch, g in
             (ch, GlyphAlign.normalize(g, forChar: ch))
         }
 

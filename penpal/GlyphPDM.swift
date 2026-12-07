@@ -20,9 +20,31 @@ final class GlyphPDM {
     static let shared = GlyphPDM()
 
     /// Correspondence points per (non-dot) stroke.
-    private static let pointsPerStroke = 18
+    private static let pointsPerStroke = 24
     /// How boldly to sample the modes; 0.5 stays well inside the training hull.
     private static let sampleSpread: CGFloat = 0.5
+
+    private struct SeededRNG {
+        private var state: UInt64
+        init(seed: UInt64) {
+            self.state = seed == 0 ? 0x9E3779B97F4A7C15 : seed
+        }
+        mutating func nextUInt64() -> UInt64 {
+            state &+= 0x9E3779B97F4A7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            return z ^ (z >> 31)
+        }
+        mutating func nextUnitDouble() -> Double {
+            Double(nextUInt64() >> 11) / Double(1 << 53)
+        }
+        mutating func nextGaussian() -> Double {
+            let u1 = max(1e-12, nextUnitDouble())
+            let u2 = nextUnitDouble()
+            return sqrt(-2 * log(u1)) * cos(2 * .pi * u2)
+        }
+    }
 
     private struct Model {
         var memberIndexes: [Int]      // variant indices sharing the topology
@@ -40,9 +62,13 @@ final class GlyphPDM {
     func invalidateAll() { cache.removeAll() }
 
     /// A freshly sampled variation of the letter, or nil to fall back to
-    /// discrete variant picking.
-    func sample(key: String, variants: [PersonalGlyph]) -> PersonalGlyph? {
-        guard variants.count >= 2 else { return nil }
+    /// discrete variant picking. Explicitly gated off when `messiness <= 0`.
+    func sample(key: String,
+                seed: UInt64? = nil,
+                forChar ch: Character? = nil,
+                messiness: CGFloat = 1.0,
+                variants: [PersonalGlyph]) -> PersonalGlyph? {
+        guard messiness > 0, variants.count >= 2 else { return nil }
         let model: Model?
         if let cached = cache[key] {
             model = cached
@@ -51,7 +77,12 @@ final class GlyphPDM {
             cache[key] = model
         }
         guard let model else { return nil }
-        return Self.generate(from: model, variants: variants)
+        return Self.generate(from: model, variants: variants,
+                             seed: seed, forChar: ch, messiness: messiness)
+    }
+
+    func sample(key: String, variants: [PersonalGlyph]) -> PersonalGlyph? {
+        sample(key: key, seed: nil, forChar: nil, messiness: 1.0, variants: variants)
     }
 
     // MARK: - Model fitting
@@ -129,17 +160,24 @@ final class GlyphPDM {
     // MARK: - Sampling
 
     private static func generate(from model: Model,
-                                 variants: [PersonalGlyph]) -> PersonalGlyph? {
+                                 variants: [PersonalGlyph],
+                                 seed: UInt64?,
+                                 forChar ch: Character?,
+                                 messiness: CGFloat) -> PersonalGlyph? {
+        var rng = SeededRNG(seed: seed ?? UInt64.random(in: 1...UInt64.max))
+        let spread = sampleSpread * min(1.2, max(0.25, messiness))
+
         // Shape = mean + Σ bₖ·φₖ with bₖ ~ N(0, σₖ)·spread, clamped in-hull.
         var x = model.mean
         for (k, mode) in model.modes.enumerated() {
-            var b = CGFloat(randn()) * model.stds[k] * sampleSpread
+            var b = CGFloat(rng.nextGaussian()) * model.stds[k] * spread
             b = min(1.4 * model.stds[k], max(-1.4 * model.stds[k], b))
             for i in 0..<x.count { x[i] += b * mode[i] }
         }
 
         // Timing/pressure donor: a real variant from the topology group.
-        guard let donorIdx = model.memberIndexes.randomElement() else { return nil }
+        guard !model.memberIndexes.isEmpty else { return nil }
+        let donorIdx = model.memberIndexes[Int(rng.nextUInt64() % UInt64(model.memberIndexes.count))]
         let donor = variants[donorIdx]
         let p = pointsPerStroke
 
@@ -152,8 +190,9 @@ final class GlyphPDM {
             if isDot {
                 let c = model.dotMeans[dotCursor]
                 dotCursor += 1
-                strokes.append([CGPoint(x: c.x + CGFloat.random(in: -0.02...0.02),
-                                        y: c.y + CGFloat.random(in: -0.02...0.02))])
+                let jx = CGFloat(rng.nextUnitDouble() * 2 - 1) * 0.02
+                let jy = CGFloat(rng.nextUnitDouble() * 2 - 1) * 0.02
+                strokes.append([CGPoint(x: c.x + jx, y: c.y + jy)])
                 widths.append([donor.widths.flatMap {
                     si < $0.count ? $0[si].first : nil
                 } ?? 0.12])
@@ -191,25 +230,39 @@ final class GlyphPDM {
                                    inputSource: donor.inputSource,
                                    quality: donor.quality)
         guard PersonalFontStore.isValid(result) else { return nil }
-        return GlyphAlign.reseat(result)
+        return GlyphAlign.reseat(result, forChar: ch)
     }
 
     // MARK: - Helpers
 
-    /// Index-parameter linear resample (capture is distance-interpolated, so
-    /// index ≈ arc length — good correspondence and it keeps time alignment).
+    /// True arc-length linear resample for consistent geometric point correspondence.
     private static func resample(_ pts: [CGPoint], to count: Int) -> [CGPoint] {
         guard count > 0 else { return [] }
         guard count > 1, pts.count > 1 else {
             return Array(repeating: pts.first ?? .zero, count: count)
         }
+        var lengths: [CGFloat] = [0]
+        lengths.reserveCapacity(pts.count)
+        for i in 1..<pts.count {
+            let d = hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)
+            lengths.append(lengths[i - 1] + d)
+        }
+        let total = lengths.last ?? 0
+        guard total > 1e-5 else {
+            return Array(repeating: pts[0], count: count)
+        }
         var out: [CGPoint] = []
+        out.reserveCapacity(count)
+        var seg = 0
         for i in 0..<count {
-            let t = CGFloat(i) * CGFloat(pts.count - 1) / CGFloat(count - 1)
-            let j = min(pts.count - 2, Int(t))
-            let u = t - CGFloat(j)
-            out.append(CGPoint(x: pts[j].x + (pts[j + 1].x - pts[j].x) * u,
-                               y: pts[j].y + (pts[j + 1].y - pts[j].y) * u))
+            let target = total * CGFloat(i) / CGFloat(count - 1)
+            while seg + 1 < lengths.count - 1 && lengths[seg + 1] < target {
+                seg += 1
+            }
+            let segLen = lengths[seg + 1] - lengths[seg]
+            let u = segLen > 1e-6 ? min(1, max(0, (target - lengths[seg]) / segLen)) : 0
+            out.append(CGPoint(x: pts[seg].x + (pts[seg + 1].x - pts[seg].x) * u,
+                               y: pts[seg].y + (pts[seg + 1].y - pts[seg].y) * u))
         }
         return out
     }

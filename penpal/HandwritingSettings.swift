@@ -121,6 +121,10 @@ final class HandwritingSettings: ObservableObject {
     /// In conversational modes (Companion, Language Partner, Debate Partner),
     /// automatically reply after a calm, abortable countdown right beside ink.
     @Published var autoReplyInConversation: Bool { didSet { save() } }
+    /// R3: Learn words/letters passively on-device from the user's own canvas notes.
+    @Published var passiveHandwritingLearning: Bool { didSet { save() } }
+    /// R2: Render prose replies using natural style-transferred flow, fragments, and joins.
+    @Published var naturalHandwritingFlow: Bool { didSet { save() } }
 
     private init(defaults: UserDefaults = .standard) {
         let savedMode = defaults.string(forKey: "penpal.settings.sizeMode")
@@ -207,6 +211,8 @@ final class HandwritingSettings: ObservableObject {
         confirmBeforeSolving = defaults.object(forKey: "penpal.settings.confirmSolve") as? Bool ?? true
         showInlinePromptChip = defaults.object(forKey: "penpal.settings.showInlinePromptChip") as? Bool ?? true
         autoReplyInConversation = defaults.object(forKey: "penpal.settings.autoReplyInConversation") as? Bool ?? false
+        passiveHandwritingLearning = defaults.object(forKey: "penpal.settings.passiveLearning") as? Bool ?? true
+        naturalHandwritingFlow = defaults.object(forKey: "penpal.settings.naturalFlow") as? Bool ?? true
         if needsDefaultMigration || upgradedToBundledCloud { save() }
     }
 
@@ -309,6 +315,8 @@ final class HandwritingSettings: ObservableObject {
         d.set(confirmBeforeSolving, forKey: "penpal.settings.confirmSolve")
         d.set(showInlinePromptChip, forKey: "penpal.settings.showInlinePromptChip")
         d.set(autoReplyInConversation, forKey: "penpal.settings.autoReplyInConversation")
+        d.set(passiveHandwritingLearning, forKey: "penpal.settings.passiveLearning")
+        d.set(naturalHandwritingFlow, forKey: "penpal.settings.naturalFlow")
     }
 }
 

@@ -8,6 +8,15 @@ struct AdaptiveWritingStyle {
     var tipWidth: CGFloat
     /// Horizontal drift per vertical point in page coordinates.
     var slant: CGFloat
+    /// Full measured view-space slope (dx/dy, negative = right-leaning in view space).
+    var observedSlant: CGFloat
+
+    init(xHeight: CGFloat, tipWidth: CGFloat, slant: CGFloat, observedSlant: CGFloat? = nil) {
+        self.xHeight = xHeight
+        self.tipWidth = tipWidth
+        self.slant = slant
+        self.observedSlant = observedSlant ?? slant
+    }
 
     static func measure(_ strokes: [PKStroke], fallbackXHeight: CGFloat) -> AdaptiveWritingStyle? {
         let visible = strokes.filter { $0.renderBounds.width > 1 || $0.renderBounds.height > 1 }
@@ -36,17 +45,37 @@ struct AdaptiveWritingStyle {
             }
         }
         slopes.sort()
-        let observedSlant = slopes.isEmpty ? 0 : slopes[slopes.count / 2]
-        let slant = min(0.2, max(-0.2, observedSlant * 0.5))
-        return AdaptiveWritingStyle(xHeight: xHeight, tipWidth: measured.tipWidth, slant: slant)
+        let rawSlant = slopes.isEmpty ? 0 : slopes[slopes.count / 2]
+        let slant = min(0.2, max(-0.2, rawSlant * 0.5))
+        return AdaptiveWritingStyle(xHeight: xHeight, tipWidth: measured.tipWidth,
+                                    slant: slant, observedSlant: rawSlant)
     }
 
-    func apply(to strokes: [InkStroke], baseline: CGFloat) -> [InkStroke] {
-        guard abs(slant) > 0.005 else { return strokes }
+    /// Shears strokes to match the prompt's slant without double-slanting ink
+    /// that already carries the user's `profileSlant` (unit space: positive = right).
+    func apply(to strokes: [InkStroke], baseline: CGFloat, profileSlant: CGFloat = 0) -> [InkStroke] {
+        // Captured/style-transferred strokes already have view-space shear `-profileSlant`.
+        let residual = min(0.12, max(-0.12, (observedSlant + profileSlant) * 0.5))
+        let fallbackShear = slant
+        guard abs(residual) > 0.005 || abs(fallbackShear) > 0.005 else { return strokes }
+
         return strokes.map { stroke in
+            let isAlreadySlanted = stroke.source == .exact
+                || stroke.source == .fragments
+                || stroke.source == .vae
+                || (stroke.source == .letters && stroke.confidence > 0)
+            let shear = isAlreadySlanted ? residual : fallbackShear
+            guard abs(shear) > 0.005 else { return stroke }
+            let ys = stroke.points.map(\.y)
+            let strokeMaxY = ys.max() ?? baseline
+            // Use the passed baseline on the first line; on wrapped lower lines use
+            // the stroke's local baseline so lower lines don't drift sideways.
+            let localBaseline = abs(strokeMaxY - baseline) <= max(24, xHeight * 2.2)
+                ? baseline
+                : strokeMaxY
             var result = stroke
             result.points = stroke.points.map { point in
-                CGPoint(x: point.x + slant * (point.y - baseline), y: point.y)
+                CGPoint(x: point.x + shear * (point.y - localBaseline), y: point.y)
             }
             return result
         }

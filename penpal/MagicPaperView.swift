@@ -138,7 +138,13 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     }
     /// When true (Smart Shapes Mode toggle), every lifted stroke snaps
     /// immediately to a clean geometric shape and box-to-send / idle OCR pause.
-    var smartShapesMode: Bool = false
+    var smartShapesMode: Bool = false {
+        didSet {
+            if smartShapesMode {
+                cancelPassiveHarvest()
+            }
+        }
+    }
     /// How long the pen must rest before the page looks for a drawn gesture
     /// or a finished "=" expression. Deliberately a constant and not a
     /// setting: it is a recognition delay, not a reply delay, and no
@@ -290,6 +296,12 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     /// dissolved at the exact moment the resulting ink starts appearing.
     private var pendingBoxStrokes: [PKStroke]?
 
+    // MARK: Passive handwriting learning (R3)
+    private var excludedStrokeFingerprints: Set<StrokeFingerprint> = []
+    private var passiveHarvestTask: Task<Void, Never>?
+    private var handProfileObserver: NSObjectProtocol?
+    private static let passiveHarvestDelayNanoseconds: UInt64 = 2_800_000_000
+
     /// Long-press deletion for typed content and any unmigrated legacy reply.
     private enum PenpalHit { case reply(UUID), typed(Int) }
     private var pendingHit: PenpalHit?
@@ -430,7 +442,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                itemNoteID != currentID {
                 return
             }
-            self.writeReplyText(reply)
+            self.writeReplyText(reply, isMath: item.kind == .solveMath || item.capability == "mathematician")
         }
         Outbox.shared.onGaveUp = { [weak self] item in
             // Be honest rather than silently dropping it — the user was told
@@ -553,6 +565,16 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                                              action: #selector(handleHover(_:)))
         canvas.addGestureRecognizer(hover)
 
+        handProfileObserver = NotificationCenter.default.addObserver(
+            forName: .handProfileDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.cancelPassiveHarvest()
+            }
+        }
+
         applySettings()
         // Load math.js in the background so the first "=" answers instantly.
         MathEngine.shared.warmUp()
@@ -643,6 +665,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             paper.style = settings.paperStyle
             layoutPaper()   // ruling period may differ per style
         }
+        if !settings.passiveHandwritingLearning {
+            cancelPassiveHarvest()
+        }
     }
 
     // MARK: - Notes chrome API
@@ -696,6 +721,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         // A reply that was still animating belongs to the previous note —
         // stop it and drop it so it can't leak onto this one.
         loadGeneration += 1
+        cancelPassiveHarvest()
         pendingBake = nil
         pendingBoxStrokes = nil
         bakedUpTo = 0
@@ -723,6 +749,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         let migration = migrateReplyInks(replyInks, into: drawing)
         suppressChanges = true
         canvas.drawing = migration.drawing
+        excludedStrokeFingerprints = Set(migration.drawing.strokes.map(StrokeFingerprint.init))
         lastReplyStrokeCount = migration.drawing.strokes.count
         lastObservedStrokeCount = migration.drawing.strokes.count
 
@@ -818,6 +845,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
     func teardown() {
         loadGeneration += 1
+        cancelPassiveHarvest()
         idleTimer?.invalidate()
         idleTimer = nil
         holdTimer?.invalidate()
@@ -845,6 +873,10 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             toolPicker.removeObserver(self)
         }
         NotificationCenter.default.removeObserver(self)
+        if let handProfileObserver {
+            NotificationCenter.default.removeObserver(handProfileObserver)
+            self.handProfileObserver = nil
+        }
         canvas.undoManager?.removeAllActions(withTarget: self)
         codeBlockViews.forEach { $0.removeFromSuperview() }
         codeBlockViews.removeAll()
@@ -913,6 +945,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
     func undo(showFeedback: Bool = false) {
         idleTimer?.invalidate()
+        cancelPassiveHarvest()
         dismissIntentChip()
         dismissPromptChip(animated: false, snooze: false)
         dismissAnswerPreviewIfNeeded()
@@ -931,6 +964,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
         let actionName = manager.undoActionName.trimmingCharacters(in: .whitespacesAndNewlines)
         manager.undo()
+        pruneExcludedFingerprints(keeping: canvas.drawing.strokes)
         lastObservedStrokeCount = canvas.drawing.strokes.count
         lastReplyStrokeCount = min(lastReplyStrokeCount, canvas.drawing.strokes.count)
         publishPendingInk()
@@ -950,6 +984,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
     func redo(showFeedback: Bool = false) {
         idleTimer?.invalidate()
+        cancelPassiveHarvest()
         dismissIntentChip()
         dismissPromptChip(animated: false, snooze: false)
         dismissAnswerPreviewIfNeeded()
@@ -965,6 +1000,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
         let actionName = manager.redoActionName.trimmingCharacters(in: .whitespacesAndNewlines)
         manager.redo()
+        pruneExcludedFingerprints(keeping: canvas.drawing.strokes)
         lastObservedStrokeCount = canvas.drawing.strokes.count
         lastReplyStrokeCount = min(lastReplyStrokeCount, canvas.drawing.strokes.count)
         publishPendingInk()
@@ -983,6 +1019,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
     func clearDrawing() {
         loadGeneration += 1
+        cancelPassiveHarvest()
+        excludedStrokeFingerprints.removeAll()
         pendingBake = nil
         pendingBoxStrokes = nil
         bakedUpTo = 0
@@ -1179,7 +1217,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                         store.append(role: "assistant", content: text)
                         self.renderReply(text, placement: placement,
                                          celebrate: true,
-                                         matchStrokes: sourceStrokes)
+                                         matchStrokes: sourceStrokes,
+                                         purpose: .math)
                         return
 
                     case .failed(let message):
@@ -1220,7 +1259,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             messiness: messiness * 0.5,
             useUserHand: true,
             settings: settings,
-            allowSynthesis: false)
+            allowSynthesis: false,
+            flowMode: .strict)
         guard !sequence.strokes.isEmpty else { return }
         let matched = Self.sampleUserInk(from: sourceStrokes)
         renderer.inkColor = displayInkColor(for: settings.replyInkColor(matching: matched?.color))
@@ -1453,7 +1493,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             messiness: messiness * 0.5,
             useUserHand: true,
             settings: settings,
-            allowSynthesis: false)          // math is never synthesised
+            allowSynthesis: false,
+            flowMode: .strict)          // math is never synthesised
         guard !sequence.strokes.isEmpty else { return }
         renderer.inkColor = displayInkColor(for: settings.replyInkColor(matching: matched?.color))
         renderer.showAnswerGhost(sequence.strokes, baseWidth: baseWidth)
@@ -1564,8 +1605,10 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
     /// Replaces the drawing without re-entering the reply pipeline.
     private func applyDrawing(_ drawing: PKDrawing) {
+        cancelPassiveHarvest()
         suppressChanges = true
         canvas.drawing = drawing
+        excludedStrokeFingerprints = Set(drawing.strokes.map(StrokeFingerprint.init))
         suppressChanges = false
         lastObservedStrokeCount = drawing.strokes.count
         lastReplyStrokeCount = min(lastReplyStrokeCount, drawing.strokes.count)
@@ -1584,6 +1627,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     private func bakeStroke(_ raw: InkStroke, baseWidth: CGFloat, color: UIColor) -> Bool {
         let smoothed = HandwritingRenderer.smoothed(raw, amount: CGFloat(settings.smoothness))
         guard let pk = Self.pkStroke(from: smoothed, baseWidth: baseWidth, color: color) else { return false }
+        excludedStrokeFingerprints.insert(StrokeFingerprint(stroke: pk))
         suppressChanges = true
         var drawing = canvas.drawing
         // Insert at the reply baseline so strokes the user draws while the AI
@@ -2215,6 +2259,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             canvasView.drawing = drawing
             suppressChanges = false
         }
+        excludedStrokeFingerprints.remove(StrokeFingerprint(stroke: rawLast))
+        excludedStrokeFingerprints.insert(StrokeFingerprint(stroke: snapped))
+        cancelPassiveHarvest()
         didSnapLastStroke = true
         lastObservedStrokeCount = canvasView.drawing.strokes.count
         lastReplyStrokeCount = canvasView.drawing.strokes.count
@@ -2548,6 +2595,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     /// it just like anywhere else on the page. Any floating prompt chip (and
     /// any active Auto-reply countdown) cancels immediately on touch-down.
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+        cancelPassiveHarvest()
         setActiveCodeBlock(nil)
         dismissPromptChip(animated: true, snooze: false)
         TourEventBus.shared.emit(.inkWritten)
@@ -2571,14 +2619,17 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         guard InkAnalyzer.detectGesture(all: all, newStart: newStart) == nil else { return }
         if consumeBoxedSelectionIfPresent(all: all, newStart: newStart) {
             idleTimer?.invalidate()
+            cancelPassiveHarvest()
             lastReplyStrokeCount = all.count
         }
     }
 
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         guard !suppressChanges else { return }
+        cancelPassiveHarvest()
+        let previousCount = lastObservedStrokeCount
         let currentCount = canvasView.drawing.strokes.count
-        let addedSingleStroke = (currentCount == lastObservedStrokeCount + 1)
+        let addedSingleStroke = (currentCount == previousCount + 1)
         lastObservedStrokeCount = currentCount
         if addedSingleStroke, trySnapLatestStrokeIfNeeded(in: canvasView) {
             return
@@ -2616,11 +2667,18 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         publishPendingInk()
         idleTimer?.invalidate()
         if canvasView.undoManager?.isUndoing == true || canvasView.undoManager?.isRedoing == true {
+            pruneExcludedFingerprints(keeping: canvasView.drawing.strokes)
             return
+        }
+        if currentCount < previousCount {
+            pruneExcludedFingerprints(keeping: canvasView.drawing.strokes)
         }
         // While Smart Shapes Mode is active, pause idle gesture/OCR scanning so
         // sketching geometry diagrams stays completely calm and uninterrupted.
         guard !smartShapesMode else { return }
+        if currentCount > previousCount {
+            schedulePassiveHarvestIfNeeded()
+        }
         // This scan is NOT auto-reply — no capability can fire from it.
         // `replyNow(auto: true)` returns early for every specialist mode; the
         // scan exists so drawn gestures (box, strike-through, double
@@ -2633,6 +2691,60 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             guard let self else { return }
             Task { @MainActor in self.replyNow(auto: true) }
         }
+    }
+
+    private func cancelPassiveHarvest() {
+        passiveHarvestTask?.cancel()
+        passiveHarvestTask = nil
+    }
+
+    private func pruneExcludedFingerprints(keeping strokes: [PKStroke]) {
+        guard !excludedStrokeFingerprints.isEmpty else { return }
+        let live = Set(strokes.map(StrokeFingerprint.init))
+        excludedStrokeFingerprints.formIntersection(live)
+    }
+
+    private func schedulePassiveHarvestIfNeeded() {
+        cancelPassiveHarvest()
+        guard settings.passiveHandwritingLearning,
+              !smartShapesMode,
+              !isPageEditMode,
+              !suppressChanges,
+              canvas.tool is PKInkingTool else { return }
+
+        let gen = loadGeneration
+        let handID = HandProfiles.shared.active?.id
+        let delay = Self.passiveHarvestDelayNanoseconds
+        passiveHarvestTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard let self,
+                  !Task.isCancelled,
+                  self.loadGeneration == gen,
+                  HandProfiles.shared.active?.id == handID,
+                  self.settings.passiveHandwritingLearning,
+                  !self.smartShapesMode,
+                  !self.isPageEditMode,
+                  !self.renderer.isWriting,
+                  self.pendingBake == nil,
+                  !self.brainBusy else { return }
+
+            let snapshot = self.canvas.drawing.strokes
+            let unharvested = CanvasHandwritingHarvester.filterUnharvested(
+                snapshot,
+                excluding: self.excludedStrokeFingerprints
+            )
+            guard !unharvested.isEmpty else { return }
+            let traits = self.traitCollection
+            _ = await CanvasHandwritingHarvester.harvestIfEligible(
+                userStrokes: unharvested,
+                traits: traits
+            )
+        }
+    }
+
+    private var activeProfileSlant: CGFloat {
+        let store = PersonalFontStore.shared
+        return store.profile.samples > 0 ? store.profile.slant : store.styleDescriptor.slant
     }
 
     private var suppressChanges = false
@@ -2747,11 +2859,11 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         guard settings.useBrain else {
             // Offline: evaluate math expressions locally before falling back to canned companion lines.
             if let instant = MathEvaluator.instantAnswer(for: Self.ensureTrailingEquals(trimmed)) {
-                writeReplyText(instant)
+                writeReplyText(instant, isMath: true)
                 return
             }
             if case .text(let reply) = provider.reply(toNewInk: []) {
-                writeReplyText(reply)
+                writeReplyText(reply, isMath: settings.capability == "mathematician")
             }
             return
         }
@@ -2781,7 +2893,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                 store.append(role: "assistant", content: reply)
                 onThinkingChange?(false)
                 onWritingStateChange?(false)
-                writeReplyText(reply)
+                writeReplyText(reply, isMath: settings.capability == "mathematician")
             } catch {
                 guard self.loadGeneration == gen else { return }
                 self.brainBusy = false
@@ -2804,7 +2916,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     }
 
     /// Render AI (or fallback) reply text using hand or font style.
-    func writeReplyText(_ text: String) {
+    func writeReplyText(_ text: String, isMath: Bool = false) {
         idleTimer?.invalidate()
         guard !renderer.isWriting, pendingBake == nil else { return }
         publishForVoiceOver(text, isAnswer: true)   // PEN-32
@@ -2843,6 +2955,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         InkUnity.shared.beginSentence()
         StyleRL.shared.beginEpisode(explore: false)
 
+        let flowMode: HandwritingFlowMode = (!isMath && settings.naturalHandwritingFlow) ? .natural : .strict
         let sequence = StrokeFont.layoutSequence(text: text,
                                                  origin: placement.origin,
                                                  xHeight: handwritingSize,
@@ -2852,7 +2965,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                                                  messiness: messiness,
                                                  useUserHand: true,
                                                  settings: settings,
-                                                 allowSynthesis: false)
+                                                 allowSynthesis: flowMode == .natural,
+                                                 flowMode: flowMode)
         if sequence.clipped {
             StyleRL.shared.endEpisode(aborted: true)
             InkUnity.shared.endSentence()
@@ -2871,7 +2985,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         )
         let styledStrokes = adaptive?.apply(
             to: sequence.strokes,
-            baseline: placement.origin.y
+            baseline: placement.origin.y,
+            profileSlant: activeProfileSlant
         ) ?? sequence.strokes
         let strokes = ReplyInkStyle.prepare(styledStrokes, baseWidth: baseWidth)
         let bottomY = sequence.bottomY
@@ -3948,6 +4063,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         let gap = lineGap
         let messiness = self.messiness
         let useHand = settings.replyStyle != "font"
+        let flowMode: HandwritingFlowMode = settings.naturalHandwritingFlow ? .natural : .strict
         return SectionMetrics(
             inkHeight: { text, width in
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3962,7 +4078,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                     // would truncate the text and under-report its height.
                     maxY: .greatestFiniteMagnitude,
                     messiness: messiness,
-                    useUserHand: useHand
+                    useUserHand: useHand,
+                    flowMode: flowMode
                 )
                 return max(gap, laid.bottomY + gap * 0.35)
             },
@@ -4314,7 +4431,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                 self.onThinkingChange?(false)
                 self.onWritingStateChange?(false)
                 self.renderReply(reply, placement: placement,
-                                 matchStrokes: fallbackInk ?? [])
+                                 matchStrokes: fallbackInk ?? [],
+                                 purpose: capability == "mathematician" ? .math : .assistant)
                 // Safe to clear here: renderReply sets pendingBake
                 // synchronously, so the replyNow guard stays closed until
                 // the ink is fully baked.
@@ -4834,7 +4952,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             self.renderer.cancelCelebrate()
             let finish = {
                 self.renderReply(answer, placement: inline, celebrate: true,
-                                 matchStrokes: sourceStrokes)
+                                 matchStrokes: sourceStrokes, purpose: .math)
             }
             guard !ghostLines.isEmpty else {
                 finish()
@@ -4855,7 +4973,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                     messiness: self.messiness * 0.6,
                     useUserHand: true,
                     settings: self.settings,
-                    allowSynthesis: false)   // ghost steps are always math
+                    allowSynthesis: false,
+                    flowMode: .strict)   // ghost steps are always math
                 if !seq.strokes.isEmpty { stepStrokeGroups.append(seq.strokes) }
             }
             let baseWidth = max(1.0, inline.xHeight * 0.09 * CGFloat(self.settings.penWidthScale))
@@ -4934,6 +5053,10 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         guard penpalEnabled,
               let box = InkAnalyzer.detectProblemBox(all: all, newStart: newStart) else {
             return false
+        }
+        cancelPassiveHarvest()
+        for idx in box.boxStrokeIndices where all.indices.contains(idx) {
+            excludedStrokeFingerprints.insert(StrokeFingerprint(stroke: all[idx]))
         }
         dismissPromptChip(animated: false, snooze: false)
         TourEventBus.shared.emit(.boxDrawn)
@@ -5324,10 +5447,14 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     /// grammar the box gesture established: acknowledge the mark, do the
     /// thing, then dissolve the mark — the page keeps only real work.
     private func perform(_ gesture: InkAnalyzer.Gesture, all: [PKStroke]) {
+        cancelPassiveHarvest()
         switch gesture {
         case .checkWork(let region, let strokeIndices):
             TourEventBus.shared.emit(.checkWorkDone)
             let marks = strokeIndices.map { all[$0] }
+            for mark in marks {
+                excludedStrokeFingerprints.insert(StrokeFingerprint(stroke: mark))
+            }
             marks.forEach { renderer.traceBox($0) }
             // The underline was an instruction, not content.
             dissolveBoxStrokes(marks)
@@ -5338,6 +5465,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         case .strikeThrough(let targetIndices, let strokeIndex):
             TourEventBus.shared.emit(.strikeDone)
             let doomed = (targetIndices + [strokeIndex]).map { all[$0] }
+            for stroke in doomed {
+                excludedStrokeFingerprints.insert(StrokeFingerprint(stroke: stroke))
+            }
             // One undo restores everything — a mis-detected strike must never
             // cost the user work they can't get back.
             dissolveBoxStrokes(doomed, actionName: "Delete Struck Text")
@@ -5347,6 +5477,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         case .scribbleErase(let targetIndices, let strokeIndex):
             TourEventBus.shared.emit(.strikeDone)
             let doomed = (targetIndices + [strokeIndex]).map { all[$0] }
+            for stroke in doomed {
+                excludedStrokeFingerprints.insert(StrokeFingerprint(stroke: stroke))
+            }
             dissolveBoxStrokes(doomed, actionName: "Erase Scribbled Ink")
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onStatus?("")
@@ -5592,7 +5725,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             let placement = self.worksheetPlacement(for: problem, region: region,
                                                     all: all)
             self.renderReply(problem.answer, placement: placement,
-                             celebrate: true, matchStrokes: [])
+                             celebrate: true, matchStrokes: [], purpose: .math)
             // Wait for the pen to actually finish, then take a beat before the
             // next problem — the pause is what makes it read as working down a
             // page rather than as a progress bar.
@@ -5728,6 +5861,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                     needsNewPage: false
                 )
                 let purpose: ReplyRenderPurpose = switch turn.kind {
+                case "math": .math
                 case "language": .language
                 case "debate": .debate
                 default: .assistant
@@ -6030,6 +6164,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         guard removedAny else { return }
         suppressChanges = true
         canvas.drawing = PKDrawing(strokes: strokes)
+        pruneExcludedFingerprints(keeping: strokes)
         suppressChanges = false
         lastObservedStrokeCount = strokes.count
         lastReplyStrokeCount = min(lastReplyStrokeCount, strokes.count)
@@ -6067,13 +6202,14 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         // Celebrate: the soft ink wash under the finished answer — the same
         // "newly inked" beat instant math gets.
         renderReply(text, placement: placement, celebrate: true,
-                    matchStrokes: matchStrokes)
+                    matchStrokes: matchStrokes, purpose: .math)
     }
 
     // MARK: - Reply rendering (shared by pencil + local paths)
 
     private enum ReplyRenderPurpose {
         case assistant
+        case math
         case pageImport
         case language
         case debate
@@ -6081,9 +6217,10 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         var forcesCanvasInk: Bool { self == .pageImport }
         var isVoiceOverAnswer: Bool { self != .pageImport }
         var typesetsUnsupportedUnicode: Bool { self == .language }
+        var usesStrictMathFlow: Bool { self == .math }
         var undoName: String {
             switch self {
-            case .assistant: "Penpal Reply"
+            case .assistant, .math: "Penpal Reply"
             case .pageImport: "Import Page Ink"
             case .language: "Language Partner Reply"
             case .debate: "Debate Counterpoint"
@@ -6152,7 +6289,9 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         InkUnity.shared.beginSentence()
         StyleRL.shared.beginEpisode(explore: false)
 
-        // Preserve recorded letterforms in prose and math alike.
+        // Preserve recorded letterforms in prose and math alike; keep math strictly on `.strict`.
+        let flowMode: HandwritingFlowMode = (!purpose.usesStrictMathFlow && settings.naturalHandwritingFlow)
+            ? .natural : .strict
         var sequence = StrokeFont.layoutSequence(text: text,
                                                  origin: placement.origin,
                                                  xHeight: handwritingSize,
@@ -6162,8 +6301,15 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                                                  messiness: messiness,
                                                  useUserHand: true,
                                                  settings: settings,
-                                                 allowSynthesis: false)
-        if let adaptive { sequence.strokes = adaptive.apply(to: sequence.strokes, baseline: placement.origin.y) }
+                                                 allowSynthesis: flowMode == .natural,
+                                                 flowMode: flowMode)
+        if let adaptive {
+            sequence.strokes = adaptive.apply(
+                to: sequence.strokes,
+                baseline: placement.origin.y,
+                profileSlant: activeProfileSlant
+            )
+        }
         if sequence.clipped {
             StyleRL.shared.endEpisode(aborted: true)
             InkUnity.shared.endSentence()

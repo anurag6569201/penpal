@@ -259,16 +259,19 @@ final class FragmentBank {
     }
 
     /// Best harvested connector: exact pair → same height class → any pair.
-    func connector(pair: String, classKey: String) -> ConnectorSample? {
-        ((connectors[pair] ?? connectors[classKey]) ?? connectors["*"])?.randomElement()
+    func connector(pair: String, classKey: String, deterministic: Bool = false) -> ConnectorSample? {
+        let pool = (connectors[pair] ?? connectors[classKey]) ?? connectors["*"]
+        guard let pool, !pool.isEmpty else { return nil }
+        return deterministic ? pool[0] : pool.randomElement()
     }
 
     /// A harvested connector for this letter pair (or class/any-pair pools),
     /// similarity-transformed so its endpoints land exactly on p0 → p1.
     /// Nil when nothing harvested fits — caller falls back to Hermite.
     private func realConnector(pair: String, classKey: String,
-                               from p0: CGPoint, to p1: CGPoint) -> (points: [CGPoint], widths: [CGFloat])? {
-        guard let sample = connector(pair: pair, classKey: classKey),
+                               from p0: CGPoint, to p1: CGPoint,
+                               deterministic: Bool = false) -> (points: [CGPoint], widths: [CGFloat])? {
+        guard let sample = connector(pair: pair, classKey: classKey, deterministic: deterministic),
               sample.points.count >= 3,
               let s0 = sample.points.first, let s1 = sample.points.last else { return nil }
         let sv = CGPoint(x: s1.x - s0.x, y: s1.y - s0.y)
@@ -312,7 +315,7 @@ final class FragmentBank {
 
     /// Dynamic-programming cover. It favors longer, high-quality real fragments
     /// while penalizing visible geometry/pressure seams.
-    func stitch(_ word: String, connectedness: CGFloat) -> PersonalGlyph? {
+    func stitch(_ word: String, connectedness: CGFloat, deterministic: Bool = false) -> PersonalGlyph? {
         let key = word.lowercased().filter(\.isLetter)
         guard key.count >= 2 else { return nil }
         let chars = Array(key)
@@ -330,7 +333,8 @@ final class FragmentBank {
             for len in Self.ngramRange where i + len <= chars.count {
                 let sub = String(chars[i..<(i + len)])
                 guard let variants = fragments[sub] else { continue }
-                for glyph in variants where PersonalFontStore.isValid(glyph) {
+                for glyph in variants where PersonalFontStore.isValid(glyph)
+                    && (glyph.quality ?? 0.6) >= 0.45 {
                     var score = prefix.score + CGFloat(len * len)
                         + (glyph.quality ?? 0.6)
                     if let previous = prefix.parts.last {
@@ -347,12 +351,23 @@ final class FragmentBank {
             }
         }
         guard let path = best[chars.count], !path.parts.isEmpty else { return nil }
+        guard path.parts.allSatisfy({ ($0.quality ?? 0.6) >= 0.45 }) else { return nil }
+        let partBodies = path.parts.enumerated().compactMap { i, part -> CGFloat? in
+            let sub = i < path.subs.count ? path.subs[i] : ""
+            return Self.measurableBodyHeight(sub: sub, glyph: part)
+        }.filter { $0 > 0.2 }
+        if partBodies.count >= 2,
+           let cv = ScaleConsensus.coefficientOfVariation(partBodies),
+           cv > 0.14 {
+            return nil
+        }
+
         let result: PersonalGlyph?
         if path.parts.count == 1 {
             result = path.parts[0]
         } else {
             result = join(path.parts, subs: path.subs, seams: path.seams,
-                          connectedness: connectedness)
+                          connectedness: connectedness, deterministic: deterministic)
         }
         // SANITY GATE: a stitch whose width is far off the word's prior width
         // almost certainly carries donor ink or dropped letters. Rendering
@@ -362,8 +377,20 @@ final class FragmentBank {
         let expected = chars.reduce(CGFloat(0)) {
             $0 + max(0.15, StrokeFont.glyph(for: $1).width)
         }
-        guard g.width < expected * 1.55, g.width > expected * 0.45 else { return nil }
+        guard g.width < expected * 1.45, g.width > expected * 0.65 else { return nil }
         return g
+    }
+
+    private static func measurableBodyHeight(sub: String, glyph: PersonalGlyph) -> CGFloat? {
+        guard sub.contains(where: {
+            ScaleConsensus.xBodyLetters.contains($0)
+                || ScaleConsensus.partBodyLetters.contains($0)
+        }) else { return nil }
+        if sub.count >= 2 {
+            return ScaleConsensus.bodyHeight(word: sub, glyph: glyph)
+                ?? GlyphAlign.bodyHeight(glyph)
+        }
+        return GlyphAlign.bodyHeight(glyph)
     }
 
     private static func seamCost(_ a: PersonalGlyph, _ b: PersonalGlyph) -> CGFloat {
@@ -376,7 +403,7 @@ final class FragmentBank {
     }
 
     private func join(_ parts: [PersonalGlyph], subs: [String], seams: [String],
-                      connectedness: CGFloat) -> PersonalGlyph? {
+                      connectedness: CGFloat, deterministic: Bool = false) -> PersonalGlyph? {
         // SIZE UNIFICATION. Fragments arrive at their donor words' scales, so
         // a piece cut from a large-written donor renders as a mid-word size
         // jump — reads as a stray capital ("loVely"). Pull every measurable
@@ -385,19 +412,8 @@ final class FragmentBank {
         // are left alone: their stem height IS their size and comparing it
         // to bowl heights would shrink them wrongly.
         var parts = parts
-        func measurableBody(_ sub: String, _ g: PersonalGlyph) -> CGFloat? {
-            guard sub.contains(where: {
-                ScaleConsensus.xBodyLetters.contains($0)
-                    || ScaleConsensus.partBodyLetters.contains($0)
-            }) else { return nil }
-            if sub.count >= 2 {
-                return ScaleConsensus.bodyHeight(word: sub, glyph: g)
-                    ?? GlyphAlign.bodyHeight(g)
-            }
-            return GlyphAlign.bodyHeight(g)
-        }
         let bodies: [CGFloat?] = parts.indices.map { i in
-            i < subs.count ? measurableBody(subs[i], parts[i]) : nil
+            i < subs.count ? Self.measurableBodyHeight(sub: subs[i], glyph: parts[i]) : nil
         }
         let valid = bodies.compactMap { $0 }.filter { $0 > 0.2 }
         if valid.count >= 2 {
@@ -413,10 +429,9 @@ final class FragmentBank {
             }
         }
 
-        var pairs: [(Character, PersonalGlyph)] = []
-        for (i, part) in parts.enumerated() {
-            pairs.append((Character(String(i % 10)), part))
-        }
+        // Pass `nil` for character role so multi-letter fragments stay in
+        // `.letter(nil)` role and are never scaled to `.digit` cap height.
+        let pairs: [(Character?, PersonalGlyph)] = parts.map { (nil, $0) }
         guard var packed = StrokeVAE.packLetters(pairs, connectedness: connectedness) else {
             return nil
         }
@@ -427,7 +442,8 @@ final class FragmentBank {
         insertSeamConnectors(into: &packed,
                              partStrokeCounts: parts.map { $0.strokes.count },
                              seams: seams,
-                             connectedness: connectedness)
+                             connectedness: connectedness,
+                             deterministic: deterministic)
         // A light seam blend keeps fragment boundaries from jumping without
         // changing the captured strokes themselves.
         for i in 1..<packed.strokes.count {
@@ -450,7 +466,8 @@ final class FragmentBank {
     private func insertSeamConnectors(into g: inout PersonalGlyph,
                                       partStrokeCounts: [Int],
                                       seams: [String],
-                                      connectedness: CGFloat) {
+                                      connectedness: CGFloat,
+                                      deterministic: Bool = false) {
         var boundaries: [Int] = []
         var acc = 0
         for count in partStrokeCounts.dropLast() {
@@ -479,7 +496,8 @@ final class FragmentBank {
             guard LigatureEngine.shared.shouldJoin(
                 from: pairChars.count == 2 ? pairChars[0] : nil,
                 to: pairChars.count == 2 ? pairChars[1] : nil,
-                connectedness: connectedness) else { continue }
+                connectedness: connectedness,
+                deterministic: deterministic) else { continue }
 
             let wOut = g.widths.flatMap { prevIdx < $0.count ? $0[prevIdx].last : nil } ?? 0.10
             let wIn = g.widths.flatMap { nextIdx < $0.count ? $0[nextIdx].first : nil } ?? 0.10
@@ -487,7 +505,8 @@ final class FragmentBank {
 
             var pts: [CGPoint]
             var connWidths: [CGFloat]
-            if let real = realConnector(pair: pair, classKey: clsKey, from: p0, to: p1) {
+            if let real = realConnector(pair: pair, classKey: clsKey, from: p0, to: p1,
+                                        deterministic: deterministic) {
                 pts = real.points
                 // Blend harvested pressure with the local seam pressure.
                 connWidths = (0..<pts.count).map { s -> CGFloat in

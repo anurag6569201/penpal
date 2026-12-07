@@ -44,6 +44,7 @@ struct PenpalSettingsView: View {
     @State private var showAdvancedServer = (HandwritingSettings.bundledAPIBaseURL == nil)
     #endif
     @State private var previewText = "Today is a good day."
+    @State private var fontRevision = 0
     var onStatus: (String) -> Void
     var tourMode = false
     var onTourContinue: () -> Void = {}
@@ -262,6 +263,9 @@ struct PenpalSettingsView: View {
                 .presentationBackground(Pen.paper)
             }
             .manageSubscriptionsSheet(isPresented: $showManageSubscriptions)
+            .onReceive(NotificationCenter.default.publisher(for: .personalFontDidChange)) { _ in
+                fontRevision += 1
+            }
         }
     }
 
@@ -272,6 +276,7 @@ struct PenpalSettingsView: View {
             writingLayout
             handwritingFinish
         }
+        handwritingLearning
         handwritingProfiles
         handwritingInsights
     }
@@ -328,8 +333,21 @@ struct PenpalSettingsView: View {
         }
     }
 
+    private var handwritingLearning: some View {
+        let _ = fontRevision
+        return Section {
+            Toggle("Learn from my notes automatically", isOn: $settings.passiveHandwritingLearning)
+            LabeledContent("Trained samples", value: PersonalFontStore.shared.trainingSummary)
+        } header: {
+            Label("Handwriting learning", systemImage: "sparkles")
+        } footer: {
+            Text("100% on-device: Penpal learns quietly from your own handwritten notes using Apple's on-device recognition. Nothing leaves this device, and Penpal's own replies, shapes, and gestures are never harvested.")
+        }
+    }
+
     private var handwritingProfiles: some View {
-        Section {
+        let _ = fontRevision
+        return Section {
             ForEach(hands.profiles) { profile in
                 Button {
                     hands.activate(profile.id)
@@ -377,8 +395,9 @@ struct PenpalSettingsView: View {
     }
 
     private var handwritingInsights: some View {
+        let _ = fontRevision
         // Keep observations opt-in: handwriting should be described, never graded.
-        Section {
+        return Section {
             DisclosureGroup("About your handwriting", isExpanded: $showInsights) {
                 if HandwritingInsights.hasEnoughData {
                     ForEach(HandwritingInsights.current()) { insight in
@@ -409,6 +428,7 @@ struct PenpalSettingsView: View {
 
     private var handwritingFinish: some View {
         Section {
+            Toggle("Natural handwriting flow", isOn: $settings.naturalHandwritingFlow)
             LabeledContent("Stroke weight", value: settings.penWidthScale < 0.5 ? "Extra fine"
                            : settings.penWidthScale < 0.8 ? "Fine"
                            : settings.penWidthScale > 1.25 ? "Bold" : "Regular")
@@ -423,12 +443,13 @@ struct PenpalSettingsView: View {
         } header: {
             Label("Handwriting finish", systemImage: "signature")
         } footer: {
-            Text("Smoothing rounds curves. Variation adds gentle movement to generated replies. Match sizing also follows the height, slant and pen weight in the handwriting you send.")
+            Text("Natural handwriting flow adapts unseen letters, pressure, and subtle joins to match your hand. Smoothing rounds curves. Variation adds gentle movement to generated replies.")
         }
     }
 
     private var writingPreview: some View {
-        Section {
+        let _ = fontRevision
+        return Section {
             TextField("Try your own preview text", text: $previewText, axis: .vertical)
                 .lineLimit(1...3)
                 .onChange(of: previewText) { _, value in

@@ -133,12 +133,14 @@ final class LigatureEngine {
     /// Hard rules + measured probability. Nil characters, capitals, digits
     /// and punctuation never join.
     func shouldJoin(from a: Character?, to b: Character?,
-                    connectedness: CGFloat) -> Bool {
+                    connectedness: CGFloat,
+                    deterministic: Bool = false) -> Bool {
         guard let a, let b, a.isLetter, b.isLetter,
               !a.isUppercase, !b.isUppercase else { return false }
         guard let la = a.lowercased().first, let lb = b.lowercased().first else { return false }
         let p = joinProbability(from: la, to: lb, connectedness: connectedness)
         guard p > 0.12 else { return false }
+        if deterministic { return p >= 0.5 }
         return CGFloat.random(in: 0...1) < min(0.96, p)
     }
 
@@ -179,7 +181,8 @@ final class LigatureEngine {
                 pair: (Character, Character),
                 size: CGFloat, baselineY: CGFloat,
                 inkWidth: CGFloat,
-                obstacles: [CGPoint]) -> InkStroke? {
+                obstacles: [CGPoint],
+                deterministic: Bool = false) -> InkStroke? {
         guard let exit = exitTail.last, let entry = entryHead.first else { return nil }
         let dx = entry.x - exit.x
         let dy = entry.y - exit.y
@@ -192,7 +195,8 @@ final class LigatureEngine {
                                    entryUnitY: (baselineY - entry.y) / size)
 
         var path: [CGPoint]?
-        if let sample = FragmentBank.shared.connector(pair: pairKey, classKey: clsKey),
+        if let sample = FragmentBank.shared.connector(pair: pairKey, classKey: clsKey,
+                                                      deterministic: deterministic),
            sample.points.count >= 3, let sEnd = sample.points.last {
             // Sample is unit space (y up), relative to its start. Map to view
             // space and similarity-transform its endpoints onto exit → entry.
@@ -251,8 +255,21 @@ final class LigatureEngine {
             let dip = 1 - 0.25 * sin(t * .pi)
             return max(1.0, inkWidth * dip)
         }
+        var lengths: [CGFloat] = [0]
+        lengths.reserveCapacity(pts.count)
+        for i in 1..<pts.count {
+            lengths.append(lengths[i - 1] + hypot(pts[i].x - pts[i - 1].x,
+                                                  pts[i].y - pts[i - 1].y))
+        }
+        let totalLen = max(1.0, lengths.last ?? 1.0)
+        let joinSpeed = max(60.0, size * 10.0)
+        let dur = max(0.03, Double(totalLen / joinSpeed))
+        let pointTimes = lengths.map { dur * Double($0 / totalLen) }
+
         var stroke = InkStroke(points: pts, widths: widths)
         stroke.pauseBefore = 0
+        stroke.duration = dur
+        stroke.pointTimes = pointTimes
         return stroke
     }
 

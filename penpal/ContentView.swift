@@ -1885,7 +1885,7 @@ struct ContentView: View {
                 // The single workspace is intentionally additive: practice
                 // arrives beneath the current work instead of creating a file
                 // the user must later find and manage.
-                paper.writeReplyText(item.problem)
+                paper.writeReplyText(item.problem, isMath: !weakness.topic.hasPrefix("Language:"))
                 practiceInProgress = (weakness.id, item)
                 // Closing the loop: when this page gets marked, the verdict
                 // updates the schedule instead of logging a fresh weakness.
