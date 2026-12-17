@@ -30,16 +30,23 @@ from . import telemetry
 
 logger = logging.getLogger(__name__)
 
-try:  # sympy is optional — the pipeline degrades gracefully without it.
-    import sympy
-    from sympy import (
-        Eq, N, Symbol, diff, factorial, integrate, limit, oo, simplify,
-        symbols,
-    )
+_sympy_available: bool | None = None
 
-    SYMPY_AVAILABLE = True
-except Exception:  # pragma: no cover — missing dependency
-    SYMPY_AVAILABLE = False
+
+def symbolic_math_available() -> bool:
+    """Load SymPy on demand so Workers allow it to initialize its RNG."""
+    global _sympy_available, sympy
+    global Eq, N, Symbol, diff, factorial, integrate, limit, oo, simplify, symbols
+    if _sympy_available is None:
+        try:
+            import sympy
+            from sympy import Eq, N, Symbol, diff, factorial, integrate, limit, oo, simplify, symbols
+        except Exception:
+            logger.warning("Symbolic math is unavailable", exc_info=True)
+            _sympy_available = False
+        else:
+            _sympy_available = True
+    return _sympy_available
 
 # Hard wall-clock budget for any single CAS attempt (seconds). Handwriting-
 # scale problems solve in milliseconds; anything slower isn't worth the wait.
@@ -520,7 +527,7 @@ def cas_hint(message: str) -> str:
     block the solver prompt treats as ground truth. "" when unavailable.
     Never raises; bounded by CAS_TIMEOUT without blocking on shutdown.
     """
-    if not SYMPY_AVAILABLE:
+    if not symbolic_math_available():
         return ""
     pool: concurrent.futures.ThreadPoolExecutor | None = None
     try:
