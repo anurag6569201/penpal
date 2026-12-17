@@ -20,14 +20,6 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-# Prefer the packaged math dependencies in the Python Worker filesystem.
-if sys.platform == "emscripten":
-    for location in sys.path:
-        archive = Path(location) / "penpal-math.zip"
-        if archive.is_file():
-            sys.path.insert(0, str(archive))
-            break
-
 from chat.config import bind_worker_env, parse_tokens  # noqa: E402
 from chat import access, entitlements, quota  # noqa: E402
 from chat.router import (  # noqa: E402

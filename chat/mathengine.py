@@ -35,6 +35,8 @@ try:
     from sympy import Eq, N, Symbol, diff, factorial, integrate, limit, oo, simplify, symbols
 
     SYMPY_AVAILABLE = True
+except ImportError:
+    SYMPY_AVAILABLE = False
 except Exception:
     logger.warning("Symbolic math is unavailable", exc_info=True)
     SYMPY_AVAILABLE = False

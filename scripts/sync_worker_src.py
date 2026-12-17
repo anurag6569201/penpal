@@ -10,14 +10,11 @@ from __future__ import annotations
 from pathlib import Path
 import base64
 import shutil
-from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parent.parent
 CHAT_SRC = ROOT / "chat"
 CHAT_DEST = ROOT / "src" / "chat"
 PYTHON_MODULES = ROOT / "python_modules"
-MATH_PACKAGES = ("sympy", "mpmath")
-MATH_ARCHIVE = PYTHON_MODULES / "penpal-math.zip"
 
 RUNTIME_MODULES = (
     "__init__.py",
@@ -36,8 +33,8 @@ RUNTIME_MODULES = (
 
 # Unused heavy subpackages / build tools inside python_modules that are never
 # imported by Penpal at runtime (e.g., Vertex AI mTLS cryptography, gaos,
-# numpy f2py, and unused sympy physics/codegen subpackages).
-# Note: sympy/plotting is intentionally kept because sympy/__init__.py imports it.
+# numpy f2py, and the optional symbolic math engine). The Worker uses Gemini's
+# answer verification without the SymPy hint. Local Python keeps the engine.
 PRUNE_REL_DIRS = (
     "google/genai/_gaos",
     "latex2sympy2_extended",
@@ -45,22 +42,15 @@ PRUNE_REL_DIRS = (
     "numpy/f2py",
     "numpy/doc",
     "numpy/testing/tests",
-    "sympy/physics",
-    "sympy/categories",
-    "sympy/codegen",
-    "sympy/crypto",
-    "sympy/diffgeom",
-    "sympy/galgebra",
-    "sympy/holonomic",
-    "sympy/liealgebras",
-    "sympy/stats",
-    "sympy/unify",
-    "sympy/vector",
+    "sympy",
+    "mpmath",
 )
 
 PRUNE_DIST_PREFIXES = (
     "latex2sympy2_extended-",
     "antlr4",
+    "sympy-",
+    "mpmath-",
 )
 
 
@@ -116,26 +106,7 @@ def sync() -> None:
         elif path.is_file() and path.suffix in (".pyi", ".pxd", ".pyc"):
             path.unlink(missing_ok=True)
 
-    # Both packages are pure Python. Load them through zipimport so Cloudflare
-    # counts the archive instead of the expanded source files toward its limit.
-    package_dirs = [PYTHON_MODULES / name for name in MATH_PACKAGES]
-    if all(path.is_dir() for path in package_dirs):
-        temp_archive = MATH_ARCHIVE.with_suffix(".tmp")
-        with ZipFile(temp_archive, "w", compression=ZIP_DEFLATED) as archive:
-            for package in package_dirs:
-                for path in sorted(package.rglob("*")):
-                    if path.is_file():
-                        name = path.relative_to(PYTHON_MODULES).as_posix()
-                        if name in ("sympy/core/random.py", "sympy/core/symbol.py"):
-                            # Seed only SymPy's internal, non-cryptographic RNGs
-                            # so their imports can run in the startup snapshot.
-                            source = path.read_bytes().replace(b"random.Random()", b"random.Random(0)")
-                            archive.writestr(name, source)
-                        else:
-                            archive.write(path, name)
-        temp_archive.replace(MATH_ARCHIVE)
-        for package in package_dirs:
-            shutil.rmtree(package)
+    (PYTHON_MODULES / "penpal-math.zip").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

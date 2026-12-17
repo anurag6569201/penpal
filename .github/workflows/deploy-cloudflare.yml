@@ -67,3 +67,5 @@ jobs:
         run: |
           python3 scripts/release_preflight.py
           uv run --locked pywrangler deploy
+      - name: Check the deployed Worker
+        run: curl --fail --silent --show-error --max-time 20 --retry 4 --retry-all-errors https://penpal-brain.anuragsingh6569201.workers.dev/api/health/

@@ -5,6 +5,10 @@ daily usage and non-expiring Studio credit balances. The iOS app sends an
 Apple-signed app transaction so the Worker can verify the app and identify
 its wallet.
 
+The Worker runs Gemini answer verification without the optional SymPy helper
+to fit Cloudflare's startup memory limit. The iOS app still handles offline
+math, and the local Python backend still includes SymPy.
+
 ## 1. App Store Connect
 
 1. The Penpal app record already exists for bundle ID `anurag.penpal`; its
