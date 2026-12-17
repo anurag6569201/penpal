@@ -17,7 +17,7 @@ import logging
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import access, telemetry
+from . import access, mathengine, telemetry
 from .config import bind_worker_env, runtime_settings as settings
 from .gemini import (
     GeminiError,
@@ -187,6 +187,7 @@ def _handle_health() -> RouteResponse:
         "status": "ok",
         "service": "penpal-brain",
         "runtime": "cloudflare-python-worker",
+        "symbolic_math_available": mathengine.SYMPY_AVAILABLE,
         "verification": telemetry.public_snapshot(),
     })
 

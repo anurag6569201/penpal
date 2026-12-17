@@ -10,11 +10,14 @@ from __future__ import annotations
 from pathlib import Path
 import base64
 import shutil
+from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parent.parent
 CHAT_SRC = ROOT / "chat"
 CHAT_DEST = ROOT / "src" / "chat"
 PYTHON_MODULES = ROOT / "python_modules"
+MATH_PACKAGES = ("sympy", "mpmath")
+MATH_ARCHIVE = PYTHON_MODULES / "penpal-math.zip"
 
 RUNTIME_MODULES = (
     "__init__.py",
@@ -107,6 +110,20 @@ def sync() -> None:
             shutil.rmtree(path, ignore_errors=True)
         elif path.is_file() and path.suffix in (".pyi", ".pxd", ".pyc"):
             path.unlink(missing_ok=True)
+
+    # Both packages are pure Python. Load them through zipimport so Cloudflare
+    # counts the archive instead of the expanded source files toward its limit.
+    package_dirs = [PYTHON_MODULES / name for name in MATH_PACKAGES]
+    if all(path.is_dir() for path in package_dirs):
+        temp_archive = MATH_ARCHIVE.with_suffix(".tmp")
+        with ZipFile(temp_archive, "w", compression=ZIP_DEFLATED) as archive:
+            for package in package_dirs:
+                for path in sorted(package.rglob("*")):
+                    if path.is_file():
+                        archive.write(path, path.relative_to(PYTHON_MODULES))
+        temp_archive.replace(MATH_ARCHIVE)
+        for package in package_dirs:
+            shutil.rmtree(package)
 
 
 if __name__ == "__main__":
