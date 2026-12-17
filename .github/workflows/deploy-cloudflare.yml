@@ -6,7 +6,6 @@ on:
     paths:
       - "chat/**"
       - "src/**"
-      - "migrations/**"
       - "scripts/**"
       - "pyproject.toml"
       - "pylock.toml"
@@ -67,5 +66,4 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           python3 scripts/release_preflight.py
-          uv run --locked pywrangler d1 migrations apply DB --remote
           uv run --locked pywrangler deploy

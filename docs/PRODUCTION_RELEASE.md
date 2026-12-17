@@ -67,10 +67,17 @@ signed into the same Apple Account. Disable sandbox JWS before making the
 approved build publicly available.
 
 The `deploy-cloudflare.yml` workflow runs on pushes to `main` that touch the
-Worker, deployment configuration, or database migrations. It runs the
-backend checks and release preflight, applies pending D1 migrations, then
-deploys the Worker. After the new app and Worker work together, remove the
-legacy `PENPAL_TOKENS` Worker secret.
+Worker or deployment configuration. It runs the backend checks and release
+preflight before deploying the Worker. The GitHub deploy token cannot run D1
+queries. Before pushing a Worker change that depends on a new migration,
+apply it with a Cloudflare login that can manage the Penpal database:
+
+```bash
+uv run --locked pywrangler d1 migrations apply DB --remote
+```
+
+After the new app and Worker work together, remove the legacy
+`PENPAL_TOKENS` Worker secret.
 
 ## Release gates still outside this repository
 
