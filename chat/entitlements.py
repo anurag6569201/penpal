@@ -13,6 +13,10 @@ from pathlib import Path
 import time
 from typing import Any, Mapping
 
+from appstoreserverlibrary.models.Environment import Environment
+from appstoreserverlibrary.models.Type import Type
+from appstoreserverlibrary.signed_data_verifier import SignedDataVerifier
+
 from .config import runtime_settings as settings
 from .quota import CREDIT_PACKS
 
@@ -73,11 +77,6 @@ def _root_certificates() -> list[bytes]:
 
 
 def _verifiers():
-    # Import only when signed StoreKit identity is required. Local development
-    # and offline backend tests do not need the crypto package at startup.
-    from appstoreserverlibrary.models.Environment import Environment
-    from appstoreserverlibrary.signed_data_verifier import SignedDataVerifier
-
     roots = _root_certificates()
     bundle_id = str(settings.PENPAL_BUNDLE_ID or "").strip()
     app_id = str(settings.PENPAL_APP_APPLE_ID or "").strip()
@@ -152,8 +151,6 @@ class VerifiedCreditPurchase:
 
 def verify_credit_transaction(signed_transaction: str, app: AppIdentity) -> VerifiedCreditPurchase:
     """Verify a consumable transaction and bind it to this signed app identity."""
-    from appstoreserverlibrary.models.Type import Type
-
     signed = str(signed_transaction or "").strip()
     if not signed or len(signed) > MAX_JWS_LENGTH or signed.count(".") != 2:
         raise EntitlementError("A valid App Store credit purchase is required")

@@ -125,7 +125,14 @@ def sync() -> None:
             for package in package_dirs:
                 for path in sorted(package.rglob("*")):
                     if path.is_file():
-                        archive.write(path, path.relative_to(PYTHON_MODULES))
+                        name = path.relative_to(PYTHON_MODULES).as_posix()
+                        if name in ("sympy/core/random.py", "sympy/core/symbol.py"):
+                            # Seed only SymPy's internal, non-cryptographic RNGs
+                            # so their imports can run in the startup snapshot.
+                            source = path.read_bytes().replace(b"random.Random()", b"random.Random(0)")
+                            archive.writestr(name, source)
+                        else:
+                            archive.write(path, name)
         temp_archive.replace(MATH_ARCHIVE)
         for package in package_dirs:
             shutil.rmtree(package)

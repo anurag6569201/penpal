@@ -187,7 +187,7 @@ def _handle_health() -> RouteResponse:
         "status": "ok",
         "service": "penpal-brain",
         "runtime": "cloudflare-python-worker",
-        "symbolic_math_available": mathengine.symbolic_math_available(),
+        "symbolic_math_available": mathengine.SYMPY_AVAILABLE,
         "verification": telemetry.public_snapshot(),
     })
 
