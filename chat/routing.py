@@ -28,9 +28,19 @@ from .config import runtime_settings as settings
 # Rough per-million-token prices (USD). Only the RATIO matters here — this
 # exists to compare routes and spot runaway spend, not to bill anyone.
 PRICING = {
-    "flash-lite": (0.10, 0.40),
+    "flash-lite": (0.30, 2.50),
     "flash": (0.30, 2.50),
     "pro": (1.25, 10.00),
+}
+
+# Image outputs are billed at a different token rate from text. Google reports
+# generated image tokens in usage_metadata, so price those tokens separately
+# instead of silently valuing a 1K image as a few tenths of a cent of text.
+IMAGE_PRICING = {
+    "gemini-2.5-flash-image": (0.30, 30.00),
+    "gemini-3.1-flash-lite-image": (0.25, 30.00),
+    "gemini-3.1-flash-image": (0.50, 60.00),
+    "gemini-3-pro-image": (2.00, 120.00),
 }
 
 
@@ -109,6 +119,11 @@ def choose(message: str, cas_hint: str = "", has_image: bool = False,
 
 def estimate_cost(model: str, prompt_tokens: int, output_tokens: int) -> float:
     """USD estimate for one call."""
+    name = (model or "").strip().lower()
+    image_rates = IMAGE_PRICING.get(name)
+    if image_rates is not None:
+        image_input, image_output = image_rates
+        return (prompt_tokens * image_input + output_tokens * image_output) / 1_000_000
     inp, out = PRICING[_tier(model)]
     return (prompt_tokens * inp + output_tokens * out) / 1_000_000
 

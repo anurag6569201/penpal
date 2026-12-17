@@ -17,12 +17,25 @@
       "enabled": true
     }
   },
+  "triggers": {
+    "crons": ["0 3 * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "penpal-production",
+      "database_id": "308d1122-9814-4d17-95f5-bc749a651647"
+    }
+  ],
   "vars": {
-    "GEMINI_MODEL": "gemini-2.5-flash",
-    "GEMINI_IMAGE_MODEL": "gemini-2.5-flash-image",
-    "GEMINI_DETAILED_IMAGE_MODEL": "gemini-2.5-flash-image",
+    "GEMINI_MODEL": "gemini-3.5-flash-lite",
+    "GEMINI_IMAGE_MODEL": "gemini-3.1-flash-lite-image",
+    "GEMINI_DETAILED_IMAGE_MODEL": "gemini-3.1-flash-lite-image",
     "ILLUSTRATOR_TRACE_ENABLED": "true",
     "RATE_LIMIT_PER_MINUTE": "20",
-    "RATE_LIMIT_PER_DAY": "500"
+    "RATE_LIMIT_PER_DAY": "100",
+    "PENPAL_REQUIRE_APP_JWS": "true",
+    "PENPAL_APP_APPLE_ID": "6845498255",
+    "PENPAL_ALLOW_SANDBOX_JWS": "true"
   }
 }

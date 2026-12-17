@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 from .config import has_bound_worker_env, runtime_settings as settings
+from . import entitlements
 
 _lock = threading.Lock()
 _MAX_BUCKETS = 4096
@@ -149,8 +150,20 @@ def check_headers(
     Framework-agnostic access & rate-limit guard for Cloudflare Workers and HTTP routers.
     Returns `(status_code, extra_headers, json_body)` when denied, else `None`.
     """
+    if getattr(settings, "PENPAL_REQUIRE_APP_JWS", False):
+        try:
+            identity = entitlements.verify_app(headers)
+        except entitlements.EntitlementError:
+            return (401, {}, {"error": "A valid App Store app identity is required."})
+        token = identity.usage_key
+        # The signed App Store identity is stable across the account's devices.
+        # The client-controlled installation ID must not split its quota.
+        headers = {}
+    else:
+        token = None
+
     configured = set(getattr(settings, "PENPAL_TOKENS", set()) or set())
-    if not configured:
+    if token is None and not configured:
         if _is_dev_mode():
             return None
         return (
@@ -158,15 +171,15 @@ def check_headers(
             {},
             {"error": "Server authentication is not configured."},
         )
-
-    token = _token_from_headers(headers)
-    if not token or not _token_is_valid(token, configured):
-        return (401, {}, {"error": "Invalid or missing access token."})
+    elif token is None:
+        token = _token_from_headers(headers)
+        if not token or not _token_is_valid(token, configured):
+            return (401, {}, {"error": "Invalid or missing access token."})
 
     bucket_key, cap_key = _rate_limit_keys(token, headers)
     now = time.time()
     per_minute = max(1, int(getattr(settings, "RATE_LIMIT_PER_MINUTE", 20)))
-    per_day = max(1, int(getattr(settings, "RATE_LIMIT_PER_DAY", 500)))
+    per_day = max(1, int(getattr(settings, "RATE_LIMIT_PER_DAY", 100)))
     with _lock:
         minute = _get_bucket(_minute_hits, bucket_key, MINUTE, now)
         day = _get_bucket(_day_hits, bucket_key, DAY, now)

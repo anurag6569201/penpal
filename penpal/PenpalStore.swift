@@ -2,48 +2,55 @@
 //  PenpalStore.swift
 //  penpal
 //
-//  Native StoreKit 2 subscription manager + fair daily free-tier quota tracker.
-//
-//  Business model:
-//  - Penpal writing back in your own hand (Companion, Mathematician, Language
-//    Partner, Debate Partner, Check My Working, Practice) AND all on-device
-//    tools (unlimited notes, handwriting training, instant "=" math, graphing,
-//    smart shapes, backups) stay FREE — never blocked behind a paywall.
-//  - Penpal Pro unlocks unlimited Pro Studio creations:
-//      • Ink Illustrator (draw any image/diagram in your own ink)
-//      • Photo-to-Ink Tracing (trace any photo into editable ink)
-//      • Live Interactive Blocks (custom HTML/JS simulations on paper)
-//      • Whole-Page Arranger (multi-section illustrated page layout)
-//      • Photo Page Import, Whole-Page Worksheets & Camera Vision
-//    Free users get 2 Pro Studio creations per day so they can experience
-//    drawing images in their ink before subscribing.
+//  StoreKit 2 credit packs and a server-backed Studio credit wallet.
 //
 
 import Combine
 import Foundation
 import StoreKit
 
-// MARK: - Product Catalog & Feature Tiers
-
 nonisolated enum PenpalProductID {
-    static let monthly = "anurag.penpal.pro.monthly"
-    static let yearly  = "anurag.penpal.pro.yearly"
-    static let all: [String] = [yearly, monthly]
+    static let credits100 = "anurag.penpal.ai.credits.100"
+    static let credits250 = "anurag.penpal.ai.credits.250"
+    static let credits500 = "anurag.penpal.ai.credits.500"
+    static let all = [credits100, credits250, credits500]
+
+    static func credits(for productID: String) -> Int {
+        switch productID {
+        case credits100: return 100
+        case credits250: return 250
+        case credits500: return 500
+        default: return 0
+        }
+    }
 }
 
-/// Distinguishes core Penpal writing (always free, never paywalled) from heavy
-/// creative/visual Pro Studio powers (2 free daily creations, unlimited with Pro).
 nonisolated enum PenpalCloudFeature: Equatable, Sendable {
-    /// Core handwritten replies: Companion, Mathematician, Language, Debate,
-    /// Check Working, Practice. Always free — never blocked by payment.
     case writing
-    /// Heavy visual & creative Studio tools: Ink Illustrator, Photo-to-Ink
-    /// Tracing, Interactive Blocks, Whole-Page Arranger, Page Import,
-    /// Whole-Page Worksheets, and Photo Vision.
-    case proStudio
-}
+    case illustration
+    case photoTracing
+    case interactive
+    case arranger
+    case worksheet
+    case pageImport
+    case photoVision
 
-// MARK: - Daily Pro Studio Quota Tracker (pure, unit-testable)
+    var isStudio: Bool { self != .writing }
+
+    /// Must match the server's atomic route prices in `chat/quota.py`.
+    var creditCost: Int {
+        switch self {
+        case .writing: return 0
+        case .illustration: return 5
+        case .photoTracing: return 1
+        case .interactive: return 75
+        case .arranger: return 200
+        case .worksheet: return 15
+        case .pageImport: return 8
+        case .photoVision: return 20
+        }
+    }
+}
 
 nonisolated struct CloudQuotaTracker {
     let dailyLimit: Int
@@ -58,18 +65,23 @@ nonisolated struct CloudQuotaTracker {
     ) {
         self.dailyLimit = max(0, dailyLimit)
         self.defaults = defaults
-        self.dateKey = "\(keyPrefix).day"
-        self.countKey = "\(keyPrefix).count"
+        dateKey = "\(keyPrefix).day"
+        countKey = "\(keyPrefix).count"
     }
 
     static func dayStamp(for date: Date, calendar: Calendar = .current) -> String {
-        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        var utcCalendar = calendar
+        if let utc = TimeZone(secondsFromGMT: 0) {
+            utcCalendar.timeZone = utc
+        }
+        let comps = utcCalendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
     }
 
     func usedToday(now: Date = Date(), calendar: Calendar = .current) -> Int {
-        let today = Self.dayStamp(for: now, calendar: calendar)
-        guard defaults.string(forKey: dateKey) == today else { return 0 }
+        guard defaults.string(forKey: dateKey) == Self.dayStamp(for: now, calendar: calendar) else {
+            return 0
+        }
         return max(0, defaults.integer(forKey: countKey))
     }
 
@@ -77,50 +89,19 @@ nonisolated struct CloudQuotaTracker {
         max(0, dailyLimit - usedToday(now: now, calendar: calendar))
     }
 
-    func canConsume(
-        feature: PenpalCloudFeature,
-        isPro: Bool,
-        now: Date = Date(),
-        calendar: Calendar = .current
-    ) -> Bool {
-        // Penpal writing is never blocked behind payment.
-        if feature == .writing || isPro { return true }
-        return remainingToday(now: now, calendar: calendar) > 0
-    }
-
     @discardableResult
-    func recordUsage(
-        feature: PenpalCloudFeature,
-        isPro: Bool,
-        now: Date = Date(),
-        calendar: Calendar = .current
-    ) -> Int {
-        guard feature == .proStudio, !isPro else {
-            return usedToday(now: now, calendar: calendar)
-        }
+    func recordUsage(now: Date = Date(), calendar: Calendar = .current) -> Int {
         let today = Self.dayStamp(for: now, calendar: calendar)
         let next = usedToday(now: now, calendar: calendar) + 1
         defaults.set(today, forKey: dateKey)
         defaults.set(next, forKey: countKey)
         return next
     }
-
-    func reset() {
-        defaults.removeObject(forKey: dateKey)
-        defaults.removeObject(forKey: countKey)
-    }
 }
-
-// MARK: - StoreKit 2 Subscription Manager
 
 @MainActor
 final class PenpalStore: ObservableObject {
-
     static let shared = PenpalStore()
-
-    /// Free users get 2 Pro Studio creations per day (draw images in their ink,
-    /// trace photos, build interactive blocks, arrange pages) before prompting
-    /// Penpal Pro. Ordinary Penpal writing is always unlimited & free.
     nonisolated static let freeDailyStudioLimit = 2
 
     enum PurchaseOutcome: Equatable {
@@ -133,90 +114,38 @@ final class PenpalStore: ObservableObject {
     @Published private(set) var products: [Product] = []
     @Published private(set) var isLoadingProducts = false
     @Published private(set) var isPurchasing = false
-    @Published private(set) var purchasedProductIDs: Set<String> = []
-    @Published private(set) var isEligibleForIntroOffer = false
-    @Published private(set) var usedFreeToday: Int = 0
+    @Published private(set) var creditBalance = 0
+    @Published private(set) var serverRemainingStudio: Int?
+    @Published private(set) var usedFreeToday = 0
     @Published var lastErrorMessage: String?
 
-    private let quota: CloudQuotaTracker
+    private let quota = CloudQuotaTracker()
     private var updatesTask: Task<Void, Never>?
     private var started = false
 
-    #if DEBUG
-    /// Debug-only toggle to preview Pro vs Free flows without touching StoreKit.
-    @Published var debugForcePro = false
-    #endif
-
-    var isPro: Bool {
-        #if DEBUG
-        if debugForcePro { return true }
-        #endif
-        return !purchasedProductIDs.isEmpty
-    }
-
     var remainingFreeStudioToday: Int {
-        max(0, Self.freeDailyStudioLimit - quota.usedToday())
+        serverRemainingStudio ?? max(0, Self.freeDailyStudioLimit - quota.usedToday())
     }
 
-    var yearlyProduct: Product? {
-        products.first { $0.id == PenpalProductID.yearly }
+    private init() {
+        usedFreeToday = quota.usedToday()
     }
 
-    var monthlyProduct: Product? {
-        products.first { $0.id == PenpalProductID.monthly }
-    }
+    deinit { updatesTask?.cancel() }
 
-    /// Name of the active subscription plan, if subscribed.
-    var activePlanTitle: String? {
-        if purchasedProductIDs.contains(PenpalProductID.yearly) {
-            return yearlyProduct?.displayName ?? "Penpal Pro (Yearly)"
-        }
-        if purchasedProductIDs.contains(PenpalProductID.monthly) {
-            return monthlyProduct?.displayName ?? "Penpal Pro (Monthly)"
-        }
-        #if DEBUG
-        if debugForcePro { return "Penpal Pro (Debug)" }
-        #endif
-        return nil
-    }
-
-    /// Computes whole-percent savings of the annual plan vs 12× monthly plan.
-    nonisolated static func annualSavingsPercent(monthlyPrice: Decimal, yearlyPrice: Decimal) -> Int? {
-        let annualized = monthlyPrice * 12
-        guard annualized > 0, yearlyPrice > 0, yearlyPrice < annualized else { return nil }
-        let ratio = NSDecimalNumber(decimal: (annualized - yearlyPrice) / annualized).doubleValue
-        let pct = Int((ratio * 100).rounded())
-        return pct > 0 ? pct : nil
-    }
-
-    var annualSavingsPercent: Int? {
-        guard let monthly = monthlyProduct, let yearly = yearlyProduct else { return 33 }
-        return Self.annualSavingsPercent(monthlyPrice: monthly.price, yearlyPrice: yearly.price)
-    }
-
-    private init(quota: CloudQuotaTracker = CloudQuotaTracker()) {
-        self.quota = quota
-        self.usedFreeToday = quota.usedToday()
-    }
-
-    deinit {
-        updatesTask?.cancel()
-    }
-
-    /// Starts StoreKit 2 transaction monitoring and loads products + entitlements.
-    /// Safe to call multiple times; runs once at app launch.
     func start() {
         guard !started else { return }
         started = true
+        UserDefaults.standard.removeObject(forKey: "penpal.storekit.proJWS")
         refreshQuotaSnapshot()
         listenForTransactions()
         Task { @MainActor in
-            await refreshEntitlements()
+            await refreshAppTransaction()
             await loadProducts()
+            await refreshServerQuota()
+            await syncUnfinishedCreditPurchases()
         }
     }
-
-    // MARK: - Quota
 
     func refreshQuotaSnapshot() {
         usedFreeToday = quota.usedToday()
@@ -224,14 +153,39 @@ final class PenpalStore: ObservableObject {
 
     func canUse(_ feature: PenpalCloudFeature) -> Bool {
         refreshQuotaSnapshot()
-        return quota.canConsume(feature: feature, isPro: isPro)
+        guard feature.isStudio else { return true }
+        if remainingFreeStudioToday > 0 { return true }
+        return creditBalance >= feature.creditCost
     }
 
     func recordUse(of feature: PenpalCloudFeature) {
-        usedFreeToday = quota.recordUsage(feature: feature, isPro: isPro)
+        guard feature.isStudio else { return }
+        if remainingFreeStudioToday > 0 {
+            usedFreeToday = quota.recordUsage()
+            if let serverRemainingStudio {
+                self.serverRemainingStudio = max(0, serverRemainingStudio - 1)
+            }
+        } else {
+            creditBalance = max(0, creditBalance - feature.creditCost)
+        }
     }
 
-    // MARK: - StoreKit 2 Catalog & Entitlements
+    func refreshServerQuota() async {
+        do {
+            let snapshot = try await PenpalAPI.cloudQuotaSnapshot(
+                baseURL: HandwritingSettings.shared.apiBaseURL
+            )
+            serverRemainingStudio = snapshot.remainingStudio
+            creditBalance = snapshot.creditBalance
+        } catch {
+            serverRemainingStudio = nil
+        }
+    }
+
+    func refreshCreditBalance() async {
+        await syncUnfinishedCreditPurchases()
+        await refreshServerQuota()
+    }
 
     func loadProducts() async {
         guard !isLoadingProducts else { return }
@@ -239,38 +193,26 @@ final class PenpalStore: ObservableObject {
         defer { isLoadingProducts = false }
         do {
             let loaded = try await Product.products(for: PenpalProductID.all)
-            // Keep Yearly first (best value), then Monthly.
-            products = loaded.sorted { lhs, rhs in
-                let li = PenpalProductID.all.firstIndex(of: lhs.id) ?? 99
-                let ri = PenpalProductID.all.firstIndex(of: rhs.id) ?? 99
-                return li < ri
+            products = loaded.sorted {
+                (PenpalProductID.all.firstIndex(of: $0.id) ?? 99)
+                    < (PenpalProductID.all.firstIndex(of: $1.id) ?? 99)
             }
-            await refreshIntroEligibility()
             lastErrorMessage = nil
         } catch {
-            lastErrorMessage = "Couldn’t load subscription options right now. Please check your connection and try again."
+            lastErrorMessage = "Credit packs couldn’t load. Check your connection and try again."
         }
     }
 
-    private func refreshIntroEligibility() async {
-        guard let yearly = yearlyProduct, let subscription = yearly.subscription else {
-            isEligibleForIntroOffer = false
-            return
+    private func refreshAppTransaction() async {
+        do {
+            let result = try await AppTransaction.shared
+            if case .verified(let appTransaction) = result {
+                UserDefaults.standard.set(result.jwsRepresentation, forKey: "penpal.storekit.appJWS")
+                UserDefaults.standard.set(appTransaction.appTransactionID, forKey: "penpal.storekit.appTransactionID")
+            }
+        } catch {
+            // The signed app transaction is verified by the Worker on each request.
         }
-        isEligibleForIntroOffer = await subscription.isEligibleForIntroOffer
-    }
-
-    func refreshEntitlements() async {
-        var active: Set<String> = []
-        for await result in Transaction.currentEntitlements {
-            guard case .verified(let transaction) = result else { continue }
-            guard PenpalProductID.all.contains(transaction.productID) else { continue }
-            guard transaction.revocationDate == nil else { continue }
-            if let expiry = transaction.expirationDate, expiry <= Date() { continue }
-            active.insert(transaction.productID)
-        }
-        purchasedProductIDs = active
-        refreshQuotaSnapshot()
     }
 
     private func listenForTransactions() {
@@ -278,62 +220,78 @@ final class PenpalStore: ObservableObject {
         updatesTask = Task { [weak self] in
             for await update in Transaction.updates {
                 guard let self else { break }
-                if case .verified(let transaction) = update {
-                    await transaction.finish()
-                    await self.refreshEntitlements()
+                guard case .verified(let transaction) = update,
+                      PenpalProductID.credits(for: transaction.productID) > 0 else { continue }
+                do {
+                    try await self.deliverCreditPurchase(
+                        signedTransaction: update.jwsRepresentation,
+                        transaction: transaction
+                    )
+                } catch {
+                    self.lastErrorMessage = "Purchase is saved with Apple. Penpal will add the credits when it reconnects."
                 }
             }
         }
     }
 
-    // MARK: - Purchase & Restore
+    private func syncUnfinishedCreditPurchases() async {
+        for await result in Transaction.unfinished {
+            guard case .verified(let transaction) = result,
+                  PenpalProductID.credits(for: transaction.productID) > 0 else { continue }
+            do {
+                try await deliverCreditPurchase(
+                    signedTransaction: result.jwsRepresentation,
+                    transaction: transaction
+                )
+            } catch {
+                lastErrorMessage = "Purchase is saved with Apple. Penpal will add the credits when it reconnects."
+            }
+        }
+    }
 
     func purchase(_ product: Product) async -> PurchaseOutcome {
         guard !isPurchasing else { return .cancelled }
+        guard PenpalProductID.credits(for: product.id) > 0 else {
+            return .failed("This credit pack is not configured.")
+        }
         isPurchasing = true
         lastErrorMessage = nil
         defer { isPurchasing = false }
-
         do {
-            let result = try await product.purchase()
-            switch result {
+            switch try await product.purchase() {
             case .success(let verification):
-                switch verification {
-                case .verified(let transaction):
-                    await transaction.finish()
-                    await refreshEntitlements()
-                    return .purchased
-                case .unverified:
-                    let msg = "Couldn’t verify that purchase with the App Store."
-                    lastErrorMessage = msg
-                    return .failed(msg)
+                guard case .verified(let transaction) = verification else {
+                    return .failed("Apple couldn’t verify that purchase.")
                 }
-
+                try await deliverCreditPurchase(
+                    signedTransaction: verification.jwsRepresentation,
+                    transaction: transaction
+                )
+                return .purchased
             case .pending:
                 return .pending
-
             case .userCancelled:
                 return .cancelled
-
             @unknown default:
                 return .cancelled
             }
         } catch {
-            let msg = "Purchase couldn’t be completed right now. Please try again."
-            lastErrorMessage = msg
-            return .failed(msg)
+            lastErrorMessage = error.localizedDescription
+            return .failed(error.localizedDescription)
         }
     }
 
-    func restorePurchases() async -> Bool {
-        lastErrorMessage = nil
-        do {
-            try await AppStore.sync()
-            await refreshEntitlements()
-            return isPro
-        } catch {
-            lastErrorMessage = "Couldn’t restore purchases right now. Please try again."
-            return false
-        }
+    private func deliverCreditPurchase(
+        signedTransaction: String,
+        transaction: Transaction
+    ) async throws {
+        let snapshot = try await PenpalAPI.addPurchasedCredits(
+            signedTransaction: signedTransaction,
+            baseURL: HandwritingSettings.shared.apiBaseURL
+        )
+        creditBalance = snapshot.creditBalance
+        await transaction.finish()
+        await refreshServerQuota()
     }
+
 }

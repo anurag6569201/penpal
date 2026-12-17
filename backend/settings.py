@@ -164,7 +164,7 @@ REST_FRAMEWORK = {
 }
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 # Hard deadline for one Gemini call. A hung request otherwise holds a worker
 # until the process restarts. Generous on purpose: a large interactive build
 # with a 64k output budget can legitimately take minutes.
@@ -189,9 +189,9 @@ GEMINI_ILLUSTRATOR_MODEL = os.getenv("GEMINI_ILLUSTRATOR_MODEL", "")
 # PEN-36 (trace path) — Balanced uses the fast image model; Detailed uses the
 # premium model. Kept independently configurable so deployments can choose
 # their own latency/cost ceiling without changing the client quality contract.
-GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image")
+GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image")
 GEMINI_DETAILED_IMAGE_MODEL = os.getenv(
-    "GEMINI_DETAILED_IMAGE_MODEL", "gemini-3-pro-image"
+    "GEMINI_DETAILED_IMAGE_MODEL", "gemini-3.1-flash-lite-image"
 )
 
 # Legacy/default tier for clients that omit `quality`: on selects Detailed image
@@ -215,18 +215,27 @@ GEMINI_VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", "")
 # Comma-separated shared tokens. When empty AND dev mode is on, the API stays
 # open for LAN testing. When empty and dev mode is OFF, the app refuses to
 # start rather than quietly serving an unauthenticated, quota-spending API.
+PENPAL_REQUIRE_APP_JWS = _flag("PENPAL_REQUIRE_APP_JWS")
+if PENPAL_REQUIRE_APP_JWS and not DEV_MODE:
+    raise RuntimeError("Signed App Store mode requires the Cloudflare Worker and its D1 binding.")
+PENPAL_ALLOW_SANDBOX_JWS = _flag("PENPAL_ALLOW_SANDBOX_JWS")
+PENPAL_APP_APPLE_ID = os.getenv("PENPAL_APP_APPLE_ID", "")
+PENPAL_BUNDLE_ID = os.getenv("PENPAL_BUNDLE_ID", "anurag.penpal")
+APPLE_IAP_KEY_ID = os.getenv("APPLE_IAP_KEY_ID", "")
+APPLE_IAP_ISSUER_ID = os.getenv("APPLE_IAP_ISSUER_ID", "")
+APPLE_IAP_PRIVATE_KEY = os.getenv("APPLE_IAP_PRIVATE_KEY", "")
 PENPAL_TOKENS = {
     t.strip() for t in os.getenv("PENPAL_TOKENS", "").split(",") if t.strip()
 }
-if not PENPAL_TOKENS and not DEV_MODE:
+if not PENPAL_TOKENS and not PENPAL_REQUIRE_APP_JWS and not DEV_MODE:
     raise RuntimeError(
         "PENPAL_TOKENS must be set when not running in dev mode — otherwise "
         "anyone who can reach this server can spend your Gemini quota. "
-        "Set PENPAL_TOKENS=<random-string> (and the same value in the app), "
+        "Set PENPAL_TOKENS=<random-string> for local server access, "
         "or run with PENPAL_DEV=1 for local testing."
     )
 
 # Per-token limits. Solve requests are the expensive ones (solve + verify,
 # sometimes + correction), so they get their own tighter budget.
 RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "20"))
-RATE_LIMIT_PER_DAY = int(os.getenv("RATE_LIMIT_PER_DAY", "500"))
+RATE_LIMIT_PER_DAY = int(os.getenv("RATE_LIMIT_PER_DAY", "100"))

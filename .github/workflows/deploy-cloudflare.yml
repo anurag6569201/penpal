@@ -6,8 +6,11 @@ on:
     paths:
       - "chat/**"
       - "src/**"
+      - "migrations/**"
       - "scripts/**"
       - "pyproject.toml"
+      - "pylock.toml"
+      - "uv.lock"
       - "wrangler.jsonc"
       - ".github/workflows/deploy-cloudflare.yml"
   pull_request:
@@ -42,7 +45,7 @@ jobs:
   deploy:
     name: Deploy Python Worker to Cloudflare
     needs: test
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -62,13 +65,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          GEMINI_API_KEY_SECRET: ${{ secrets.GEMINI_API_KEY }}
-          PENPAL_TOKENS_SECRET: ${{ secrets.PENPAL_TOKENS }}
         run: |
-          uv run pywrangler deploy
-          if [ -n "$GEMINI_API_KEY_SECRET" ]; then
-            printf "%s" "$GEMINI_API_KEY_SECRET" | npx wrangler secret put GEMINI_API_KEY
-          fi
-          if [ -n "$PENPAL_TOKENS_SECRET" ]; then
-            printf "%s" "$PENPAL_TOKENS_SECRET" | npx wrangler secret put PENPAL_TOKENS
-          fi
+          python3 scripts/release_preflight.py
+          uv run --locked pywrangler d1 migrations apply DB --remote
+          uv run --locked pywrangler deploy

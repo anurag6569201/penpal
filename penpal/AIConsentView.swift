@@ -29,7 +29,7 @@ struct AIConsentView: View {
                             Text("Before Penpal uses Cloud AI")
                                 .font(.system(.title3, design: .serif, weight: .semibold))
                                 .foregroundStyle(Pen.inkPrimary)
-                            Text("Your notebook stays on this device unless you ask for cloud help.")
+                            Text("Your notebook stays on this device. Dictation and Cloud AI process only what you choose to use.")
                                 .font(Pen.caption)
                                 .foregroundStyle(Pen.inkFaded)
                         }
@@ -39,19 +39,25 @@ struct AIConsentView: View {
                         disclosureRow(
                             icon: "pencil.and.outline",
                             title: "What is sent",
-                            detail: "Only the specific handwritten prompt, cropped problem, photo, or spoken question you send — plus recent conversation context for follow-ups."
+                            detail: "Only the specific handwritten prompt, cropped problem, selected photo, or dictated text you submit — plus recent conversation context for follow-ups. Penpal does not upload your whole notebook."
                         )
                         Divider().overlay(Pen.rule)
                         disclosureRow(
                             icon: "cloud",
                             title: "Who processes it",
-                            detail: "Sent over HTTPS through Penpal's server to Google Gemini to generate replies, verify math, sketch illustrations, and build interactive blocks."
+                            detail: "The submitted content goes over HTTPS through Penpal's server to Google Gemini. A signed, pseudonymous Apple app transaction is sent to Penpal's server for app verification and usage limits; it is not sent to Gemini."
+                        )
+                        Divider().overlay(Pen.rule)
+                        disclosureRow(
+                            icon: "waveform",
+                            title: "Voice dictation",
+                            detail: "Apple Speech transcribes your audio. Audio stays on-device when the selected language supports it; otherwise Apple may process it over the network. If you then submit the transcript to Cloud AI, Penpal sends the text, not the audio."
                         )
                         Divider().overlay(Pen.rule)
                         disclosureRow(
                             icon: "lock.shield",
                             title: "Your privacy & control",
-                            detail: "No account is required, nothing is used for ad tracking, and your full notebook remains local. Turn off Cloud AI anytime in Settings — on-device \"=\" math and handwriting always work offline."
+                            detail: "No account is required and Penpal does not use your data for ad tracking. Turn off Cloud AI anytime in Settings — on-device \"=\" math and handwriting always work offline."
                         )
                     }
                     .padding(18)
@@ -136,7 +142,12 @@ struct PenpalPrivacyInfoView: View {
                     infoRow(
                         icon: "hand.raised",
                         title: "No tracking or ads",
-                        detail: "Penpal does not track you across apps or websites and does not link data to a personal account. An anonymous per-install ID is used solely for fair rate limiting."
+                        detail: "Penpal does not track you across apps or websites. A signed, pseudonymous app transaction identifies your download to Penpal's server for usage limits and credit purchases. It is not sent to Gemini; Penpal does not receive your Apple Account email or payment details."
+                    )
+                    infoRow(
+                        icon: "waveform",
+                        title: "Voice dictation",
+                        detail: "Apple Speech transcribes dictated audio. Audio remains on-device when supported for the selected language; otherwise Apple may process it over the network. Penpal sends only the resulting text to Cloud AI if you submit it."
                     )
                 } header: {
                     Text("Cloud AI & Third Parties")
@@ -157,6 +168,25 @@ struct PenpalPrivacyInfoView: View {
                     Text("Your Choice")
                 } footer: {
                     Text("Revoking consent immediately turns off Penpal Cloud Brain and stops all cloud AI requests until you approve again.")
+                }
+
+                if let privacyURL = PenpalLegalLinks.privacyPolicyURL {
+                    Section {
+                        Link("Read the full Privacy Policy", destination: privacyURL)
+                    }
+                }
+
+                Section {
+                    if let deletionURL = PenpalLegalLinks.supportURL(
+                        subject: "Penpal cloud data deletion request",
+                        body: "App transaction ID: \(UserDefaults.standard.string(forKey: "penpal.storekit.appTransactionID") ?? "unavailable")"
+                    ) {
+                        Link("Request Cloud Data Deletion", destination: deletionURL)
+                    }
+                } header: {
+                    Text("Delete Cloud Records")
+                } footer: {
+                    Text("Email support to request deletion of Penpal's server usage records. Notes on your device and Apple purchase records are separate.")
                 }
             }
             .scrollContentBackground(.hidden)
@@ -222,11 +252,17 @@ struct PenpalReportIssueView: View {
                 }
 
                 Section {
+                    if let reportURL = PenpalLegalLinks.supportURL(
+                        subject: "Penpal AI issue report", body: buildReportText()
+                    ) {
+                        Link(destination: reportURL) {
+                            Label("Email Report to Support", systemImage: "envelope")
+                        }
+                    }
                     Button {
-                        let summary = buildReportText()
-                        UIPasteboard.general.string = summary
+                        UIPasteboard.general.string = buildReportText()
                         dismiss()
-                        onSubmitted("Report copied to clipboard — you can paste it into an email or support message.")
+                        onSubmitted("Report copied to clipboard.")
                     } label: {
                         Label("Copy Report Summary", systemImage: "doc.on.doc")
                     }

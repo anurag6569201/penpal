@@ -16,9 +16,7 @@ struct InteractivePermissionView: View {
                 Text(prompt.target.reason)
                     .foregroundStyle(Pen.inkFaded)
 
-                Text("This permission applies only to this block. It cannot read your notes, Penpal credentials, or another block’s storage.")
-                    .font(.footnote)
-                    .foregroundStyle(Pen.inkFaded)
+                permissionDisclosure
 
                 Spacer()
 
@@ -48,5 +46,19 @@ struct InteractivePermissionView: View {
         .presentationDetents([.medium])
         .presentationDragIndicator(.hidden)
         .interactiveDismissDisabled()
+    }
+
+    @ViewBuilder
+    private var permissionDisclosure: some View {
+        switch prompt.target {
+        case .capability:
+            Text("This permission applies only to this block. It cannot read your notes, Penpal credentials, or another block’s storage. If you also allow the block to connect to a website, it may share information this permission provides with that site.")
+                .font(.footnote)
+                .foregroundStyle(Pen.inkFaded)
+        case .domain(let host, _):
+            Text("This lets this block connect to \(host). The site may receive information the block sends to it and handles that information under its own privacy practices. It cannot read your notes, Penpal credentials, or another block’s storage.")
+                .font(.footnote)
+                .foregroundStyle(Pen.inkFaded)
+        }
     }
 }

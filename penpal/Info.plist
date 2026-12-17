@@ -17,13 +17,15 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Penpal uses the microphone when you dictate a question or math problem, and for an interactive block only after you approve that block.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Penpal uses speech recognition to transcribe spoken questions and math problems onto your page.</string>
+	<string>Penpal uses Apple's Speech service to transcribe spoken questions and math problems. Audio may be sent to Apple when on-device recognition is unavailable.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Penpal lets an interactive block use your location only after you approve that block.</string>
 	<key>PENPAL_API_BASE_URL</key>
 	<string>$(PENPAL_API_BASE_URL)</string>
-	<key>PENPAL_ACCESS_TOKEN</key>
-	<string>$(PENPAL_ACCESS_TOKEN)</string>
+	<key>PENPAL_PRIVACY_POLICY_URL</key>
+	<string>$(PENPAL_PRIVACY_POLICY_URL)</string>
+	<key>PENPAL_SUPPORT_EMAIL</key>
+	<string>$(PENPAL_SUPPORT_EMAIL)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

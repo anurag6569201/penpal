@@ -381,8 +381,9 @@ enum QuickCaptureTrainer {
         lineBaselines: [CGFloat]? = nil,
         xHeightHint: CGFloat? = nil,
         recognizedWords: [InkRecognizer.RecognizedWordBox]? = nil,
-        store: PersonalFontStore = .shared
+        store: PersonalFontStore? = nil
     ) -> HarvestSummary {
+        let store = store ?? PersonalFontStore.shared
         let usable = HarvesterGeometry.usableStrokes(from: strokes)
         guard !usable.isEmpty else { return HarvestSummary() }
 
@@ -1221,8 +1222,9 @@ enum CanvasHandwritingHarvester {
     static func harvestIfEligible(
         userStrokes: [PKStroke],
         traits: UITraitCollection? = nil,
-        store: PersonalFontStore = .shared
+        store: PersonalFontStore? = nil
     ) async -> HarvestSummary {
+        let store = store ?? PersonalFontStore.shared
         let filtered = filterUnharvested(userStrokes, excluding: [])
         guard !filtered.isEmpty else { return HarvestSummary() }
         let startHandID = activeHandID
@@ -1237,8 +1239,9 @@ enum CanvasHandwritingHarvester {
     static func harvestRecognizedWords(
         _ words: [InkRecognizer.RecognizedWordBox],
         from userStrokes: [PKStroke],
-        store: PersonalFontStore = .shared
+        store: PersonalFontStore? = nil
     ) -> HarvestSummary {
+        let store = store ?? PersonalFontStore.shared
         let eligibleStrokes = filterUnharvested(userStrokes, excluding: [])
         guard !eligibleStrokes.isEmpty, !words.isEmpty else { return HarvestSummary() }
 

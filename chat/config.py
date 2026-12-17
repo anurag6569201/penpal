@@ -21,27 +21,34 @@ _worker_env: contextvars.ContextVar[dict[str, Any] | None] = contextvars.Context
 
 _DEFAULTS: dict[str, Any] = {
     "GEMINI_API_KEY": "",
-    "GEMINI_MODEL": "gemini-2.5-flash",
+    "GEMINI_MODEL": "gemini-3.5-flash-lite",
     "GEMINI_FAST_MODEL": "",
     "GEMINI_VERIFY_MODEL": "",
     "GEMINI_IMPORT_MODEL": "",
     "GEMINI_ILLUSTRATOR_MODEL": "",
-    "GEMINI_IMAGE_MODEL": "gemini-2.5-flash-image",
-    "GEMINI_DETAILED_IMAGE_MODEL": "gemini-3-pro-image",
+    "GEMINI_IMAGE_MODEL": "gemini-3.1-flash-lite-image",
+    "GEMINI_DETAILED_IMAGE_MODEL": "gemini-3.1-flash-lite-image",
     "GEMINI_TIMEOUT_SECONDS": 240,
     "ILLUSTRATOR_TRACE_ENABLED": True,
     "GEMINI_LANGUAGE_MODEL": "",
     "GEMINI_DEBATE_MODEL": "",
     "GEMINI_VISION_MODEL": "",
     "PENPAL_TOKENS": set(),
+    "PENPAL_REQUIRE_APP_JWS": False,
+    "PENPAL_ALLOW_SANDBOX_JWS": False,
+    "PENPAL_APP_APPLE_ID": "",
+    "PENPAL_BUNDLE_ID": "anurag.penpal",
+    "APPLE_IAP_KEY_ID": "",
+    "APPLE_IAP_ISSUER_ID": "",
+    "APPLE_IAP_PRIVATE_KEY": "",
     "RATE_LIMIT_PER_MINUTE": 20,
-    "RATE_LIMIT_PER_DAY": 500,
+    "RATE_LIMIT_PER_DAY": 100,
     "PENPAL_DEV": False,
     "DEV_MODE": False,
     "CORS_ALLOWED_ORIGINS": [],
 }
 
-_BOOL_KEYS = {"ILLUSTRATOR_TRACE_ENABLED", "PENPAL_DEV", "DEV_MODE"}
+_BOOL_KEYS = {"ILLUSTRATOR_TRACE_ENABLED", "PENPAL_DEV", "DEV_MODE", "PENPAL_REQUIRE_APP_JWS", "PENPAL_ALLOW_SANDBOX_JWS"}
 _INT_KEYS = {"RATE_LIMIT_PER_MINUTE", "RATE_LIMIT_PER_DAY", "GEMINI_TIMEOUT_SECONDS"}
 
 

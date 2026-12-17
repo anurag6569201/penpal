@@ -1,4 +1,5 @@
 import Foundation
+import StoreKit
 // CGRect/CGFloat for WorksheetProblem.Box (PEN-15). Foundation does not
 // re-export CoreGraphics under explicit modules, so this must be named.
 import CoreGraphics
@@ -6,10 +7,8 @@ import CoreGraphics
 /// Talks to the Django + Gemini brain.
 enum PenpalAPI {
 
-    /// PEN-26 — access token for the brain. Empty in local dev (the server
-    /// runs open with PENPAL_DEV=1); required once the server is deployed.
-    /// Stored in the keychain-backed defaults rather than compiled in, so it
-    /// can be rotated without shipping a build.
+    /// Optional token for the debug-only custom server. Production uses
+    /// Apple-signed app and credit-purchase transactions instead.
     static func cleanToken(_ raw: String?) -> String {
         var trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""))
@@ -29,17 +28,21 @@ enum PenpalAPI {
 
     static var accessToken: String {
         get {
-            let saved = cleanToken(UserDefaults.standard.string(forKey: "penpal.accessToken"))
-            if !saved.isEmpty { return saved }
-            return cleanToken(Bundle.main.object(forInfoDictionaryKey: "PENPAL_ACCESS_TOKEN") as? String)
+            #if DEBUG
+            return cleanToken(UserDefaults.standard.string(forKey: "penpal.accessToken"))
+            #else
+            return ""
+            #endif
         }
         set {
+            #if DEBUG
             let cleaned = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleaned.isEmpty {
                 UserDefaults.standard.removeObject(forKey: "penpal.accessToken")
             } else {
                 UserDefaults.standard.set(cleaned, forKey: "penpal.accessToken")
             }
+            #endif
         }
     }
 
@@ -74,11 +77,28 @@ enum PenpalAPI {
     }
 
     /// Applies auth headers to every outgoing request.
+    private static func ensureAppProof() async {
+        guard UserDefaults.standard.string(forKey: "penpal.storekit.appJWS") == nil else { return }
+        guard let result = try? await AppTransaction.shared else { return }
+        if case .verified(let appTransaction) = result {
+            UserDefaults.standard.set(result.jwsRepresentation, forKey: "penpal.storekit.appJWS")
+            UserDefaults.standard.set(appTransaction.appTransactionID, forKey: "penpal.storekit.appTransactionID")
+        }
+    }
+
     private static func authorize(_ request: inout URLRequest) {
+        #if DEBUG
         request.setValue(deviceId, forHTTPHeaderField: "X-Penpal-Device-Id")
+        #endif
+        if let appJWS = UserDefaults.standard.string(forKey: "penpal.storekit.appJWS"), !appJWS.isEmpty {
+            request.setValue(appJWS, forHTTPHeaderField: "X-Penpal-App-JWS")
+        }
+        #if DEBUG
         let token = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else { return }
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        #endif
     }
     struct ChatRequest: Encodable {
         let message: String
@@ -131,7 +151,17 @@ enum PenpalAPI {
         var errorDescription: String? {
             switch self {
             case .badURL: return "Invalid API base URL."
-            case .http(let code, let body): return "Server error (\(code)): \(body)"
+            case .http(let code, let body):
+                if code == 402 && body.localizedCaseInsensitiveContains("Not enough Studio credits") {
+                    return "This tool needs more Studio credits. Choose a credit pack to continue."
+                }
+                if code == 429 && body.localizedCaseInsensitiveContains("daily limit") {
+                    return "You’ve reached today’s cloud AI request limit. Try again tomorrow."
+                }
+                if code == 429 && body.localizedCaseInsensitiveContains("too many requests") {
+                    return "Penpal is receiving requests too quickly. Wait a moment and try again."
+                }
+                return "Server error (\(code)): \(body)"
             case .emptyReply: return "Penpal returned an empty reply."
             case .transport(let err): return err.localizedDescription
             }
@@ -153,6 +183,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.setValue(conversationId, forHTTPHeaderField: "X-Conversation-Id")
         request.timeoutInterval = 45
@@ -232,6 +263,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.setValue(conversationId, forHTTPHeaderField: "X-Conversation-Id")
         // Complex blocks may use a bounded build → review → repair loop.
@@ -302,6 +334,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.setValue(conversationId, forHTTPHeaderField: "X-Conversation-Id")
         // A page fans out to several specialists at once, so the wall-clock
@@ -357,6 +390,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.timeoutInterval = 180
         request.httpBody = try JSONEncoder().encode(Body(
@@ -401,6 +435,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         // Full-page problems run solve + verify (+ maybe a correction pass).
         request.timeoutInterval = 120
@@ -489,6 +524,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         // A full page of problems is the slowest call the app makes.
         request.timeoutInterval = 180
@@ -556,6 +592,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         // A full page read is comparable in cost to worksheet solving.
         request.timeoutInterval = 180
@@ -710,6 +747,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.timeoutInterval = quality == "detailed" ? 240 : 120
 
@@ -762,6 +800,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.timeoutInterval = quality == "detailed" ? 120 : 60
 
@@ -839,6 +878,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.timeoutInterval = 90
 
@@ -900,6 +940,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.timeoutInterval = 90
 
@@ -978,6 +1019,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.timeoutInterval = 180
 
@@ -1066,6 +1108,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.timeoutInterval = 120
 
@@ -1131,6 +1174,7 @@ enum PenpalAPI {
                 request.setValue("application/json",
                                  forHTTPHeaderField: "Content-Type")
                 request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                await ensureAppProof()
                 authorize(&request)
                 request.timeoutInterval = 120
 
@@ -1199,6 +1243,7 @@ enum PenpalAPI {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        await ensureAppProof()
         authorize(&request)
         request.timeoutInterval = 60
 
@@ -1290,5 +1335,78 @@ enum PenpalAPI {
         } catch {
             return false
         }
+    }
+
+    struct CloudQuotaSnapshot {
+        let remainingStudio: Int
+        let creditBalance: Int
+    }
+
+    private struct CloudQuotaResponse: Decodable {
+        let remaining_studio: Int
+        let credit_balance: Int
+    }
+
+    static func cloudQuotaSnapshot(baseURL: String) async throws -> CloudQuotaSnapshot {
+        let url = try endpoint("/api/quota/", baseURL: baseURL)
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        await ensureAppProof()
+        authorize(&request)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else { throw APIError.http(code, "Could not check Studio uses") }
+        let responseBody = try JSONDecoder().decode(CloudQuotaResponse.self, from: data)
+        return CloudQuotaSnapshot(
+            remainingStudio: max(0, responseBody.remaining_studio),
+            creditBalance: max(0, responseBody.credit_balance)
+        )
+    }
+
+    struct CreditPurchaseSnapshot {
+        let creditBalance: Int
+    }
+
+    private struct CreditPurchaseRequest: Encodable {
+        let signed_transaction: String
+    }
+
+    private struct CreditPurchaseResponse: Decodable {
+        let credit_balance: Int
+        let credited: Bool
+    }
+
+    static func addPurchasedCredits(
+        signedTransaction: String,
+        baseURL: String
+    ) async throws -> CreditPurchaseSnapshot {
+        let url = try endpoint("/api/credits/purchase/", baseURL: baseURL)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 20
+        await ensureAppProof()
+        authorize(&request)
+        request.httpBody = try JSONEncoder().encode(
+            CreditPurchaseRequest(signed_transaction: signedTransaction)
+        )
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            throw APIError.transport(error)
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            let parsed = try? JSONDecoder().decode(ErrorBody.self, from: data)
+            throw APIError.http(code, parsed?.error ?? String(data: data, encoding: .utf8) ?? "no body")
+        }
+        let result = try JSONDecoder().decode(CreditPurchaseResponse.self, from: data)
+        return CreditPurchaseSnapshot(creditBalance: max(0, result.credit_balance))
+    }
+
+    private struct ErrorBody: Decodable {
+        let error: String?
     }
 }

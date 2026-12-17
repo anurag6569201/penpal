@@ -318,10 +318,10 @@ class MathPipelineTests(GeminiTestCase):
         self.assertEqual(len(models.of_kind("solver")), 2)
         self.assertEqual(len(models.of_kind("verifier")), 1)
 
-    def test_math_uses_temperature_zero(self):
+    def test_math_uses_default_temperature(self):
         models = self.install()
         gemini.generate_reply("2+2 =", capability="mathematician")
-        self.assertEqual(models.of_kind("solver")[0][2].temperature, 0.0)
+        self.assertIsNone(models.of_kind("solver")[0][2].temperature)
 
     def test_math_preserves_line_structure(self):
         # One step per line is the whole layout contract on ruled paper.
@@ -410,7 +410,7 @@ class VerifierRobustnessTests(GeminiTestCase):
         gemini.generate_reply("2+2 =", capability="mathematician")
         config = models.of_kind("verifier")[0][2]
         self.assertEqual(config.response_mime_type, "application/json")
-        self.assertEqual(config.thinking_config.thinking_budget, 0)
+        self.assertEqual(config.thinking_config.thinking_level, "MINIMAL")
 
     def test_empty_solver_reply_is_an_error_not_an_empty_page(self):
         self.install(solver="")
@@ -485,10 +485,10 @@ class CompanionTests(GeminiTestCase):
         self.assertEqual(gemini.generate_reply("hi", capability="companion"),
                          "One line. Another line.")
 
-    def test_companion_keeps_some_creativity(self):
+    def test_companion_uses_default_temperature(self):
         models = self.install()
         gemini.generate_reply("hi", capability="companion")
-        self.assertGreater(models.of_kind("solver")[0][2].temperature, 0.5)
+        self.assertIsNone(models.of_kind("solver")[0][2].temperature)
 
     def test_empty_message_is_rejected(self):
         self.install()
@@ -666,8 +666,8 @@ class InteractiveBlockTests(GeminiTestCase):
         configs = [call[2] for call in models.of_kind("solver")]
         self.assertEqual([c.max_output_tokens for c in configs],
                          [32_000, 48_000, 64_000])
-        self.assertEqual([c.thinking_config.thinking_budget for c in configs],
-                         [2048, 512, 0])
+        self.assertEqual([c.thinking_config.thinking_level for c in configs],
+                         ["MEDIUM", "LOW", "MINIMAL"])
 
     def test_persistent_truncation_is_salvaged_rather_than_a_503(self):
         # Every attempt is cut off. A partial block the user can see beats
@@ -900,8 +900,8 @@ class ArrangerTests(GeminiTestCase):
         sections = gemini.plan_page("x")["sections"]
         self.assertEqual(len(sections), 4)
         live = [s for s in sections if s["block"] == "interactive"]
-        self.assertEqual(len(live), 2)
-        self.assertEqual(sections[2]["capability"], "companion")
+        self.assertEqual(len(live), 1)
+        self.assertEqual(sections[1]["capability"], "companion")
 
     def test_section_count_is_capped(self):
         self.plan_only(json.dumps({
@@ -913,7 +913,7 @@ class ArrangerTests(GeminiTestCase):
                 for i in range(1, 20)
             ],
         }))
-        self.assertEqual(len(gemini.plan_page("x")["sections"]), 7)
+        self.assertEqual(len(gemini.plan_page("x")["sections"]), 4)
 
     def test_sections_without_a_prompt_are_dropped(self):
         # A specialist cannot work from nothing, so an empty prompt is not a
@@ -2648,7 +2648,7 @@ class VisionTurnTests(GeminiTestCase):
         self.assertEqual(result["kind"], "language")
         self.assertTrue(result["correction"]["found_error"])
         self.assertIsNotNone(models.calls[-1][2].thinking_config)
-        self.assertEqual(models.calls[-1][2].thinking_config.thinking_budget, 1024)
+        self.assertEqual(models.calls[-1][2].thinking_config.thinking_level, "MEDIUM")
 
     def test_debate_photo_keeps_perspective_trust_tier(self):
         models = self.install(solver=DEBATE_TURN)
@@ -2656,7 +2656,7 @@ class VisionTurnTests(GeminiTestCase):
         self.assertEqual(result["kind"], "debate")
         self.assertEqual(result["trust"], "perspective")
         self.assertIsNotNone(models.calls[-1][2].thinking_config)
-        self.assertEqual(models.calls[-1][2].thinking_config.thinking_budget, 1024)
+        self.assertEqual(models.calls[-1][2].thinking_config.thinking_level, "MEDIUM")
 
     def test_illustrator_photo_fails_closed(self):
         models = self.install()

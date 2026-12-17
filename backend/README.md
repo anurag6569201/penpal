@@ -11,12 +11,8 @@ cd /Users/anuragsingh/Documents/GitHub/penpal
 cp .env.example .dev.vars   # set GEMINI_API_KEY=...
 uv run pywrangler dev
 
-# 2. Set production secrets on Cloudflare
-npx wrangler secret put GEMINI_API_KEY
-npx wrangler secret put PENPAL_TOKENS
-
-# 3. Deploy to Cloudflare Workers
-uv run pywrangler deploy
+# Production requires an Apple App Store app ID, App Store Server API key,
+# and a D1 database. Follow ../docs/PRODUCTION_RELEASE.md.
 ```
 
 ## Standalone Local Setup (Zero-Django or Django)
@@ -75,7 +71,7 @@ Response:
 {
   "reply": "Long days leave a quiet kind of ache. What part weighed on you most?",
   "conversation_id": "optional",
-  "model": "gemini-2.5-flash"
+  "model": "gemini-3.5-flash-lite"
 }
 ```
 

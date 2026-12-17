@@ -173,7 +173,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
     /// before transmitting user content (App Store Guidelines 5.1.1 / 5.1.2).
     var onCloudAIConsentRequest: ((@escaping (Bool) -> Void) -> Void)?
     /// Fired when the user reaches their daily free Cloud AI limit and needs
-    /// Penpal Pro to continue with cloud-backed features.
+    /// free daily creations or purchased Studio credits to continue.
     var onPaywallRequest: ((@escaping (Bool) -> Void) -> Void)?
     var onDrawingChange: ((PKDrawing) -> Void)?
     var onUndoRedoChange: ((Bool, Bool) -> Void)?
@@ -749,7 +749,11 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         let migration = migrateReplyInks(replyInks, into: drawing)
         suppressChanges = true
         canvas.drawing = migration.drawing
-        excludedStrokeFingerprints = Set(migration.drawing.strokes.map(StrokeFingerprint.init))
+        var migratedFingerprints = Set<StrokeFingerprint>()
+        for stroke in migration.drawing.strokes {
+            migratedFingerprints.insert(StrokeFingerprint(stroke: stroke))
+        }
+        excludedStrokeFingerprints = migratedFingerprints
         lastReplyStrokeCount = migration.drawing.strokes.count
         lastObservedStrokeCount = migration.drawing.strokes.count
 
@@ -1088,10 +1092,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         }
     }
 
-    /// Enforces Third-Party AI consent on all cloud requests, and Penpal Pro /
-    /// daily free Studio quota ONLY on heavy visual & creative Pro Studio tools
-    /// (`PenpalCloudFeature.proStudio`). Ordinary Penpal writing (`.writing`)
-    /// is never blocked behind payment.
+    /// Enforces Cloud AI consent and the free daily or purchased credit balance
+    /// for Studio tools. Ordinary Penpal writing (`.writing`) stays free.
     private func readyForCloudRequest(
         feature: PenpalCloudFeature,
         retry: @escaping () -> Void
@@ -1101,28 +1103,32 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             return false
         }
         if !PenpalStore.shared.canUse(feature) {
-            withPaywallAccess(allowed: retry)
+            withPaywallAccess(feature: feature, allowed: retry)
             return false
         }
         PenpalStore.shared.recordUse(of: feature)
         return true
     }
 
-    private func withPaywallAccess(allowed: @escaping () -> Void) {
-        if PenpalStore.shared.canUse(.proStudio) {
-            allowed()
-            return
+    private func withPaywallAccess(
+        feature: PenpalCloudFeature = .interactive,
+        allowed: @escaping () -> Void
+    ) {
+        let store = PenpalStore.shared
+        if store.remainingFreeStudioToday == 0,
+           store.creditBalance < feature.creditCost {
+            onStatus?("This tool uses \(feature.creditCost) Studio credits; you have \(store.creditBalance). Add a credit pack to continue.")
         }
         guard let request = onPaywallRequest else {
             abandonPendingBox()
             setReadingBanner(false)
-            onStatus?("You’ve used today’s \(PenpalStore.freeDailyStudioLimit) free Pro Studio creations. Upgrade to Penpal Pro in Settings for unlimited Ink Illustrations & Studio tools.")
+            onStatus?("You’ve used today’s free Studio creations. Add credits to continue now, or return tomorrow for two more free uses.")
             return
         }
         let gen = loadGeneration
         request { [weak self] unlocked in
             guard let self, self.loadGeneration == gen else { return }
-            if unlocked && PenpalStore.shared.canUse(.proStudio) {
+            if unlocked && PenpalStore.shared.canUse(feature) {
                 allowed()
             } else {
                 self.abandonPendingBox()
@@ -1404,7 +1410,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Tracing needs the brain server — enable it in Settings → Behavior.")
             return
         }
-        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+        guard readyForCloudRequest(feature: .photoTracing, retry: { [weak self] in
             self?.traceExternalPhoto(rawImage)
         }) else { return }
 
@@ -1608,7 +1614,11 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
         cancelPassiveHarvest()
         suppressChanges = true
         canvas.drawing = drawing
-        excludedStrokeFingerprints = Set(drawing.strokes.map(StrokeFingerprint.init))
+        var drawingFingerprints = Set<StrokeFingerprint>()
+        for stroke in drawing.strokes {
+            drawingFingerprints.insert(StrokeFingerprint(stroke: stroke))
+        }
+        excludedStrokeFingerprints = drawingFingerprints
         suppressChanges = false
         lastObservedStrokeCount = drawing.strokes.count
         lastReplyStrokeCount = min(lastReplyStrokeCount, drawing.strokes.count)
@@ -2700,7 +2710,10 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
 
     private func pruneExcludedFingerprints(keeping strokes: [PKStroke]) {
         guard !excludedStrokeFingerprints.isEmpty else { return }
-        let live = Set(strokes.map(StrokeFingerprint.init))
+        var live = Set<StrokeFingerprint>()
+        for stroke in strokes {
+            live.insert(StrokeFingerprint(stroke: stroke))
+        }
         excludedStrokeFingerprints.formIntersection(live)
     }
 
@@ -2785,8 +2798,8 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
                 }
                 return
             }
-            if wantsInteractive && !PenpalStore.shared.canUse(.proStudio) {
-                withPaywallAccess { [weak self] in
+            if wantsInteractive && !PenpalStore.shared.canUse(.interactive) {
+                withPaywallAccess(feature: .interactive) { [weak self] in
                     self?.sendTextMessage(trimmed)
                 }
                 return
@@ -4114,7 +4127,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("The arranger needs the brain — enable it in Settings → Behavior.")
             return
         }
-        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+        guard readyForCloudRequest(feature: .arranger, retry: { [weak self] in
             self?.requestArrangedPage(message)
         }) else { return }
         guard !brainBusy, !renderer.isWriting, pendingBake == nil else {
@@ -4345,7 +4358,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Illustrator needs the brain — enable it in Settings → Behavior.")
             return
         }
-        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+        guard readyForCloudRequest(feature: .illustration, retry: { [weak self] in
             self?.requestIllustration(message, refusalPlacement: refusalPlacement)
         }) else { return }
 
@@ -4465,7 +4478,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             )
             return
         }
-        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+        guard readyForCloudRequest(feature: .interactive, retry: { [weak self] in
             self?.requestInteractive(message, placement: placement, sourceStrokes: sourceStrokes)
         }) else { return }
         onThinkingChange?(true)
@@ -5641,7 +5654,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Worksheets need the brain — enable it in Settings → Behavior.")
             return
         }
-        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+        guard readyForCloudRequest(feature: .worksheet, retry: { [weak self] in
             self?.solveWorksheet(in: region)
         }) else { return }
         let padded = region.insetBy(dx: -10, dy: -10)
@@ -5786,7 +5799,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Vision needs the brain — enable it in Settings → Behavior.")
             return
         }
-        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+        guard readyForCloudRequest(feature: .photoVision, retry: { [weak self] in
             self?.respondToExternalPhoto(rawImage, prompt: prompt)
         }) else { return }
         guard !brainBusy, !renderer.isWriting, pendingBake == nil else {
@@ -5934,7 +5947,7 @@ final class MagicPaperView: UIView, PKCanvasViewDelegate, UIEditMenuInteractionD
             onStatus?("Photo import needs the brain — enable it in Settings → Behavior.")
             return
         }
-        guard readyForCloudRequest(feature: .proStudio, retry: { [weak self] in
+        guard readyForCloudRequest(feature: .pageImport, retry: { [weak self] in
             self?.importPhotoPage(rawImage)
         }) else { return }
         // A camera photo's backing CGImage is frequently stored rotated, with

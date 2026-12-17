@@ -54,7 +54,8 @@ CORS_HEADERS: dict[str, str] = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": (
-        "Authorization, Content-Type, X-Penpal-Token, X-Penpal-Device-Id, X-Conversation-Id"
+        "Authorization, Content-Type, X-Penpal-Token, X-Penpal-Device-Id, "
+        "X-Penpal-App-JWS, X-Penpal-Pro-JWS, X-Conversation-Id"
     ),
 }
 
@@ -736,7 +737,7 @@ def dispatch(
                 raw_text = body.decode("utf-8", errors="replace")
             else:
                 raw_text = str(body)
-                if len(raw_text) > MAX_REQUEST_BODY_BYTES:
+                if len(raw_text.encode("utf-8")) > MAX_REQUEST_BODY_BYTES:
                     return _json({"error": "Request payload too large"}, status=413, headers=cors)
             try:
                 parsed = json.loads(raw_text) if raw_text.strip() else {}

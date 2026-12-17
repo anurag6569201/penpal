@@ -8,6 +8,7 @@ dependencies = [
     "sympy>=1.13,<2.0",
     "numpy>=2.0",
     "Pillow>=10.0",
+    "app-store-server-library[async]>=2,<3",
 ]
 
 [dependency-groups]

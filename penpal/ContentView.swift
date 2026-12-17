@@ -467,13 +467,13 @@ struct ContentView: View {
             hasPendingPaywallCallbacks: { !pendingPaywallCompletions.isEmpty },
             onPaywallUnlocked: {
                 resolvePaywall(unlocked: true)
-                presentStatus("Welcome to Penpal Pro — unlimited Ink Illustrations & Studio tools are active.")
+                presentStatus("Studio credits added to your balance.")
             },
             onPaywallDismiss: {
                 let wasLimit = paywallReason == .dailyLimitReached
-                resolvePaywall(unlocked: penpalStore.isPro)
-                if wasLimit && !penpalStore.isPro {
-                    presentStatus("You’ve used today’s \(PenpalStore.freeDailyStudioLimit) free Studio creations — Penpal writing and math stay free anytime.")
+                resolvePaywall(unlocked: penpalStore.creditBalance > 0)
+                if wasLimit && penpalStore.creditBalance == 0 {
+                    presentStatus("You’ve used today’s two free Studio creations. Add credits or return tomorrow for two more.")
                 }
             },
             showIncomingBackupConfirm: $showIncomingBackupConfirm,
@@ -649,10 +649,6 @@ struct ContentView: View {
 
     private func requestPaywall(reason: PaywallView.Reason = .dailyLimitReached,
                                 completion: @escaping (Bool) -> Void) {
-        if penpalStore.canUse(.proStudio) && reason == .dailyLimitReached {
-            completion(true)
-            return
-        }
         paywallReason = reason
         pendingPaywallCompletions.append(completion)
         if !showPaywall {
@@ -726,6 +722,8 @@ struct ContentView: View {
         } else if phase == .inactive {
             flushEditor()
             store.flushToDisk()
+        } else if phase == .active {
+            Task { await penpalStore.refreshCreditBalance() }
         }
     }
 
@@ -2220,11 +2218,9 @@ struct ContentView: View {
             addWritingSpace()
         }
         Divider()
-        if !penpalStore.isPro {
-            Button("Upgrade to Penpal Pro", systemImage: "sparkles") {
-                paywallReason = .upgrade
-                showPaywall = true
-            }
+        Button("Get Studio Credits", systemImage: "sparkles") {
+            paywallReason = .upgrade
+            showPaywall = true
         }
         Button("Train Handwriting", systemImage: "signature") { showTraining = true }
         Button("Penpal Settings", systemImage: "slider.horizontal.3") { showSettings = true }

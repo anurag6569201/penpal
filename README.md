@@ -86,13 +86,11 @@ The backend is built natively as a **Cloudflare Python Worker** (`src/worker.py`
 
 ```bash
 # Local Cloudflare Worker runtime (via uv + pywrangler)
-cp .env.example .dev.vars   # put GEMINI_API_KEY in .dev.vars
+cp .env.example .dev.vars   # put GEMINI_API_KEY in .dev.vars; keep PENPAL_DEV=1
 uv run pywrangler dev
 
-# Production deploy to Cloudflare Workers
-npx wrangler secret put GEMINI_API_KEY
-npx wrangler secret put PENPAL_TOKENS
-uv run pywrangler deploy
+# Production deployment needs a D1 binding and Apple StoreKit verification.
+# Follow docs/PRODUCTION_RELEASE.md before deploying.
 ```
 
 ### 2. Zero-Django standalone local server (or Django dev server)
@@ -110,9 +108,9 @@ python src/worker.py
 PENPAL_DEV=1 python manage.py runserver 0.0.0.0:8000
 ```
 
-The brain is **secure by default**: in production, requests must authenticate with `Authorization: Bearer <token>` or `X-Penpal-Token: <token>` matching `PENPAL_TOKENS`. Put the same token in the iOS app under **Settings → Behavior → Access token** (or bundle it for App Store release via `PENPAL_API_BASE_URL` and `PENPAL_ACCESS_TOKEN` in `penpal/Info.plist`). Rate limits default to 20 requests/minute and 500/day per token (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY`).
+The production brain verifies Apple-signed app and consumable purchase transactions, then records daily usage and non-expiring Studio credit balances in Cloudflare D1. The app no longer bundles a shared backend token. For setup, migration, and release checks, see [Production release](docs/PRODUCTION_RELEASE.md). Local `PENPAL_DEV=1` remains available for development.
 
-Tests: `PENPAL_DEV=1 python manage.py test chat` (302 tests, no network).
+Tests: `PENPAL_DEV=1 uv run python manage.py test chat` (no network).
 
 Then open the iOS app → write or speak on the page → Penpal replies in your handwriting or clean font.
 

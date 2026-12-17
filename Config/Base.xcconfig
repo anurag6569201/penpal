@@ -1,7 +1,8 @@
 // Base build configuration for Penpal (tracked in Git).
 // In xcconfig files `//` is treated as a comment, so `$()` is used inside `https://`.
 PENPAL_API_BASE_URL = https:/$()/penpal-brain.anuragsingh6569201.workers.dev
-PENPAL_ACCESS_TOKEN =
+PENPAL_PRIVACY_POLICY_URL = https:/$()/penpal-brain.anuragsingh6569201.workers.dev/privacy/
+PENPAL_SUPPORT_EMAIL = anurag6569201@gmail.com
 
 // Optional local secrets override (Config/Secrets.xcconfig is gitignored).
 #include? "Secrets.xcconfig"

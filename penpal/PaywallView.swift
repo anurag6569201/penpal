@@ -2,9 +2,7 @@
 //  PaywallView.swift
 //  penpal
 //
-//  Warm-paper StoreKit 2 subscription paywall for Penpal Pro.
-//  Follows App Store Guideline 3.1.2: localized StoreKit pricing, clear intro
-//  trial & auto-renewal terms, Restore Purchases, Privacy & Terms links.
+//  Non-renewing StoreKit 2 credit packs for Penpal Studio.
 //
 
 import StoreKit
@@ -23,23 +21,16 @@ struct PaywallView: View {
     var onDismiss: () -> Void = {}
 
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedProductID: String = PenpalProductID.yearly
+    @State private var selectedProductID = PenpalProductID.credits250
     @State private var feedbackMessage: String?
     @State private var showPrivacySheet = false
 
-    private static let appleStandardEULA = URL(
+    private static let standardEULA = URL(
         string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/"
     )!
 
     private var selectedProduct: Product? {
         store.products.first { $0.id == selectedProductID } ?? store.products.first
-    }
-
-    private var selectedHasFreeTrial: Bool {
-        guard let product = selectedProduct,
-              let intro = product.subscription?.introductoryOffer,
-              intro.paymentMode == .freeTrial else { return false }
-        return store.isEligibleForIntroOffer || product.id == PenpalProductID.yearly
     }
 
     var body: some View {
@@ -52,9 +43,8 @@ struct PaywallView: View {
                         limitBanner
                     }
 
-                    benefitsCard
-
-                    planSelectionSection
+                    usageCard
+                    packSelection
 
                     if let feedback = feedbackMessage ?? store.lastErrorMessage {
                         Text(feedback)
@@ -63,8 +53,7 @@ struct PaywallView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    ctaSection
-
+                    purchaseButton
                     legalFooter
                 }
                 .padding(22)
@@ -83,13 +72,12 @@ struct PaywallView: View {
                 }
             }
             .task {
-                if store.products.isEmpty {
-                    await store.loadProducts()
-                }
+                if store.products.isEmpty { await store.loadProducts() }
+                await store.refreshCreditBalance()
             }
             .sheet(isPresented: $showPrivacySheet) {
-                PenpalPrivacyInfoView(settings: settings) { msg in
-                    feedbackMessage = msg
+                PenpalPrivacyInfoView(settings: settings) { message in
+                    feedbackMessage = message
                 }
                 .presentationDetents([.medium, .large])
                 .presentationBackground(Pen.paper)
@@ -98,21 +86,19 @@ struct PaywallView: View {
         .tint(Pen.inkAccent)
     }
 
-    // MARK: - Sections
-
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 PenBrandMark(size: 38)
-                Text("PENPAL PRO STUDIO")
+                Text("PENPAL STUDIO CREDITS")
                     .font(.caption.weight(.bold))
-                    .tracking(1.6)
+                    .tracking(1.4)
                     .foregroundStyle(Pen.inkAccent)
             }
-            Text("Draw anything in your own ink.")
+            Text("Use AI when you need it.")
                 .font(.system(.largeTitle, design: .serif, weight: .semibold))
                 .foregroundStyle(Pen.inkPrimary)
-            Text("Penpal writing, math solving, and your notebook stay free. Upgrade to unlock unlimited Ink Illustrations, Photo Tracing, Interactive Blocks, Page Arranger, and Page Scans.")
+            Text("Writing, math help, and your notebook stay free. Buy Studio credits once and use them for extra creative tools whenever you want.")
                 .font(Pen.sub)
                 .foregroundStyle(Pen.inkFaded)
                 .fixedSize(horizontal: false, vertical: true)
@@ -124,7 +110,7 @@ struct PaywallView: View {
             Image(systemName: "pencil.and.outline")
                 .font(.body.weight(.semibold))
                 .foregroundStyle(Pen.inkAccent)
-            Text("You’ve used today’s \(PenpalStore.freeDailyStudioLimit) free Studio creations. Penpal writing and math stay free — upgrade for unlimited Ink Illustrations & Studio tools.")
+            Text("You’ve used today’s two free Studio creations. Add credits to keep creating now, or come back tomorrow for two more free uses.")
                 .font(.footnote)
                 .foregroundStyle(Pen.inkPrimary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -134,58 +120,61 @@ struct PaywallView: View {
         .background(Pen.accentWash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    private var benefitsCard: some View {
+    private var usageCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            benefitRow(
-                icon: "pencil.and.outline",
-                title: "Unlimited Ink Illustrations",
-                detail: "Turn any idea or diagram prompt into editable strokes drawn directly in your ink."
-            )
-            benefitRow(
-                icon: "camera.viewfinder",
-                title: "Photo-to-Ink Tracing & Vision",
-                detail: "Trace real photos into hand-drawn ink or ask Penpal about any photo or diagram."
-            )
-            benefitRow(
-                icon: "cursorarrow.click.2",
-                title: "Live Interactive Blocks",
-                detail: "Generate playable physics simulations, charts, and study widgets right beneath your Pencil."
-            )
-            benefitRow(
-                icon: "square.grid.2x2",
-                title: "Whole-Page Arranger & Scans",
-                detail: "Compose full illustrated study sheets, import paper pages into live ink, and solve full worksheets."
-            )
+            HStack {
+                Label("Your balance", systemImage: "sparkles")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Pen.inkPrimary)
+                Spacer()
+                Text("\(store.creditBalance) credits")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Pen.inkAccent)
+            }
+            Divider()
+            Text("After your two free Studio creations today:")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Pen.inkPrimary)
+            VStack(spacing: 8) {
+                creditCostRow("Ink illustration", cost: .illustration)
+                creditCostRow("Photo tracing", cost: .photoTracing)
+                creditCostRow("Import a page photo", cost: .pageImport)
+                creditCostRow("Solve a worksheet", cost: .worksheet)
+                creditCostRow("Ask about a photo", cost: .photoVision)
+                creditCostRow("Interactive block", cost: .interactive)
+                creditCostRow("Arrange a page", cost: .arranger)
+            }
+            Text("Automatic interactive-block repairs don’t use extra Studio credits.")
+                .font(.caption)
+                .foregroundStyle(Pen.inkFaded)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Purchased credits don’t expire. Your balance is used after the two free Studio creations each day.")
+                .font(.caption)
+                .foregroundStyle(Pen.inkFaded)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(18)
+        .padding(16)
         .paperCard()
     }
 
-    private func benefitRow(icon: String, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Pen.inkAccent)
-                .frame(width: 22)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Pen.inkPrimary)
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(Pen.inkFaded)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+    private func creditCostRow(_ title: String, cost feature: PenpalCloudFeature) -> some View {
+        HStack {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(Pen.inkFaded)
+            Spacer()
+            Text("\(feature.creditCost) credits")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Pen.inkPrimary)
         }
     }
 
     @ViewBuilder
-    private var planSelectionSection: some View {
+    private var packSelection: some View {
         if store.isLoadingProducts && store.products.isEmpty {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
-                Text("Loading plans from the App Store…")
+                Text("Loading credit packs from the App Store…")
                     .font(.subheadline)
                     .foregroundStyle(Pen.inkFaded)
             }
@@ -193,18 +182,15 @@ struct PaywallView: View {
             .padding(.vertical, 20)
         } else if store.products.isEmpty {
             VStack(spacing: 10) {
-                Text("Subscription plans aren’t available yet.")
+                Text("Credit packs aren’t available yet.")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(Pen.inkPrimary)
-                Text("Make sure you’re online and signed in to the App Store.")
+                Text("Check your connection and try again.")
                     .font(.caption)
                     .foregroundStyle(Pen.inkFaded)
-                    .multilineTextAlignment(.center)
-                Button("Retry") {
-                    Task { await store.loadProducts() }
-                }
-                .buttonStyle(PenSecondaryButtonStyle())
-                .frame(maxWidth: 180)
+                Button("Retry") { Task { await store.loadProducts() } }
+                    .buttonStyle(PenSecondaryButtonStyle())
+                    .frame(maxWidth: 180)
             }
             .frame(maxWidth: .infinity)
             .padding(18)
@@ -212,179 +198,106 @@ struct PaywallView: View {
         } else {
             VStack(spacing: 10) {
                 ForEach(store.products, id: \.id) { product in
-                    planCard(for: product)
+                    packCard(for: product)
                 }
             }
         }
     }
 
-    private func planCard(for product: Product) -> some View {
-        let isSelected = selectedProduct?.id == product.id
-        let isYearly = product.id == PenpalProductID.yearly
-        let hasTrial = isYearly
-            && product.subscription?.introductoryOffer?.paymentMode == .freeTrial
-            && store.isEligibleForIntroOffer
-
+    private func packCard(for product: Product) -> some View {
+        let selected = selectedProduct?.id == product.id
+        let credits = PenpalProductID.credits(for: product.id)
+        let illustrations = credits / PenpalCloudFeature.illustration.creditCost
         return Button {
             Pen.tapHaptic()
             selectedProductID = product.id
         } label: {
             HStack(spacing: 12) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
-                    .foregroundStyle(isSelected ? Pen.inkAccent : Pen.inkFaded)
-
+                    .foregroundStyle(selected ? Pen.inkAccent : Pen.inkFaded)
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(isYearly ? "Yearly" : "Monthly")
-                            .font(.headline)
-                            .foregroundStyle(Pen.inkPrimary)
-                        if isYearly, let pct = store.annualSavingsPercent {
-                            Text("SAVE \(pct)%")
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .foregroundStyle(Pen.onAccent)
-                                .background(Pen.inkAccent, in: Capsule())
-                        }
-                    }
-                    if hasTrial {
-                        Text("7-day free trial, then \(product.displayPrice)/year")
-                            .font(.caption)
-                            .foregroundStyle(Pen.inkAccent)
-                    } else if isYearly {
-                        Text("\(monthlyEquivalent(of: product)) / month, billed annually")
-                            .font(.caption)
-                            .foregroundStyle(Pen.inkFaded)
-                    } else {
-                        Text("Flexible month-to-month, cancel anytime")
-                            .font(.caption)
-                            .foregroundStyle(Pen.inkFaded)
-                    }
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text(product.displayPrice)
-                        .font(.headline.weight(.semibold))
+                    Text("\(credits) credits")
+                        .font(.headline)
                         .foregroundStyle(Pen.inkPrimary)
-                    Text(isYearly ? "per year" : "per month")
-                        .font(.caption2)
+                    Text("About \(illustrations) standard illustrations")
+                        .font(.caption)
                         .foregroundStyle(Pen.inkFaded)
                 }
+                Spacer()
+                Text(product.displayPrice)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(Pen.inkPrimary)
             }
             .padding(16)
             .background(
-                isSelected ? Pen.accentWash : Pen.paperRaised,
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                selected ? Pen.accentWash : Pen.paper,
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Pen.inkAccent : Pen.hairline,
-                        lineWidth: isSelected ? 1.75 : 0.75
-                    )
-            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(selected ? Pen.inkAccent.opacity(0.55) : Pen.inkFaded.opacity(0.2), lineWidth: 1)
+            }
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func monthlyEquivalent(of yearly: Product) -> String {
-        let perMonth = yearly.price / 12
-        return perMonth.formatted(yearly.priceFormatStyle)
-    }
-
-    private var ctaSection: some View {
+    private var purchaseButton: some View {
         VStack(spacing: 10) {
             Button {
                 guard let product = selectedProduct else { return }
                 Task {
-                    let outcome = await store.purchase(product)
-                    switch outcome {
+                    switch await store.purchase(product) {
                     case .purchased:
                         onUnlocked()
                         dismiss()
                     case .pending:
-                        feedbackMessage = "Your purchase is waiting for approval (Ask to Buy). Penpal Pro will unlock automatically once approved."
+                        feedbackMessage = "Apple will add the credits when the purchase is approved."
                     case .cancelled:
                         break
-                    case .failed(let msg):
-                        feedbackMessage = msg
+                    case .failed(let message):
+                        feedbackMessage = message
                     }
                 }
             } label: {
-                if store.isPurchasing {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small).tint(Pen.onAccent)
-                        Text("Confirming with App Store…")
-                    }
-                } else if let product = selectedProduct {
-                    if selectedHasFreeTrial && store.isEligibleForIntroOffer {
-                        Text("Start 7-Day Free Trial")
+                HStack {
+                    if store.isPurchasing {
+                        ProgressView().tint(.white)
                     } else {
-                        let cadence = product.id == PenpalProductID.yearly ? "year" : "month"
-                        Text("Subscribe — \(product.displayPrice)/\(cadence)")
+                        Text("Buy \(selectedProduct?.displayName ?? "credits")")
+                            .font(.headline)
                     }
-                } else {
-                    Text("Continue")
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 15)
             }
             .buttonStyle(PenPrimaryButtonStyle())
-            .disabled(selectedProduct == nil || store.isPurchasing)
+            .disabled(store.isPurchasing || selectedProduct == nil)
+
+            Button("Refresh credit balance") {
+                Task { await store.refreshCreditBalance() }
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(Pen.inkAccent)
         }
     }
 
     private var legalFooter: some View {
-        VStack(spacing: 10) {
-            Text(renewalDisclosureText)
+        VStack(spacing: 9) {
+            Text("One-time purchase through your Apple Account. No automatic renewal.")
                 .font(.caption2)
                 .foregroundStyle(Pen.inkFaded)
                 .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 16) {
-                Button("Restore Purchases") {
-                    Task {
-                        let restored = await store.restorePurchases()
-                        if restored {
-                            onUnlocked()
-                            dismiss()
-                        } else {
-                            feedbackMessage = "No active Penpal Pro subscription was found for this Apple Account."
-                        }
+                HStack(spacing: 18) {
+                    Button("Privacy & AI Data") { showPrivacySheet = true }
+                    if let privacyURL = PenpalLegalLinks.privacyPolicyURL {
+                        Link("Privacy Policy", destination: privacyURL)
                     }
+                    Link("Terms of Use", destination: Self.standardEULA)
                 }
                 .font(.caption.weight(.medium))
-
-                Text("·").foregroundStyle(Pen.inkFaded)
-
-                Button("Privacy & AI Data") {
-                    showPrivacySheet = true
-                }
-                .font(.caption.weight(.medium))
-
-                Text("·").foregroundStyle(Pen.inkFaded)
-
-                Link("Terms of Use", destination: Self.appleStandardEULA)
-                    .font(.caption.weight(.medium))
-            }
-            .foregroundStyle(Pen.inkAccent)
-            .frame(maxWidth: .infinity)
+                .foregroundStyle(Pen.inkAccent)
         }
-        .padding(.top, 2)
-    }
-
-    private var renewalDisclosureText: String {
-        if let product = selectedProduct {
-            let period = product.id == PenpalProductID.yearly ? "year" : "month"
-            if selectedHasFreeTrial && store.isEligibleForIntroOffer {
-                return "7-day free trial, then \(product.displayPrice)/\(period) billed to your Apple Account. Subscription automatically renews unless canceled at least 24 hours before the end of the current period. Manage or cancel anytime in Settings → Apple Account → Subscriptions."
-            }
-            return "Billed at \(product.displayPrice)/\(period) to your Apple Account. Subscription automatically renews unless canceled at least 24 hours before the end of the current period. Manage or cancel anytime in Settings → Apple Account → Subscriptions."
-        }
-        return "Subscriptions are billed to your Apple Account and automatically renew unless canceled at least 24 hours before the end of the current period. Manage or cancel anytime in your Apple Account Settings."
+        .frame(maxWidth: .infinity)
     }
 }

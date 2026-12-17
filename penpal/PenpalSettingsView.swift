@@ -37,7 +37,6 @@ struct PenpalSettingsView: View {
     @State private var showRestoreConfirm = false
     @State private var showAIConsentSheet = false
     @State private var showPaywall = false
-    @State private var showManageSubscriptions = false
     @State private var showPrivacyInfo = false
     @State private var showReportIssue = false
     #if DEBUG
@@ -110,6 +109,7 @@ struct PenpalSettingsView: View {
                 .scrollContentBackground(.hidden)
             }
             .background(Pen.paper.ignoresSafeArea())
+            .task { await penpalStore.refreshCreditBalance() }
             // Sheets don't reliably inherit the app-root .tint() — without
             // this, every native control (segmented picker, sliders,
             // toggles) falls back to a default grey/white selection instead
@@ -256,13 +256,12 @@ struct PenpalSettingsView: View {
                     settings: settings,
                     reason: .upgrade,
                     onUnlocked: {
-                        onStatus("Welcome to Penpal Pro — unlimited Ink Illustrations & Studio tools are active.")
+                        onStatus("Studio credits added to your balance.")
                     }
                 )
                 .presentationDetents([.large])
                 .presentationBackground(Pen.paper)
             }
-            .manageSubscriptionsSheet(isPresented: $showManageSubscriptions)
             .onReceive(NotificationCenter.default.publisher(for: .personalFontDidChange)) { _ in
                 fontRevision += 1
             }
@@ -646,65 +645,41 @@ struct PenpalSettingsView: View {
 
     @ViewBuilder private var behaviorSettings: some View {
         Section {
-            if penpalStore.isPro {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.seal.fill")
-                        .foregroundStyle(Pen.inkPositive)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(penpalStore.activePlanTitle ?? "Penpal Pro")
-                            .font(.subheadline.weight(.semibold))
-                        Text("Unlimited Ink Illustrations, Photo Tracing, Interactive Blocks & Scans.")
-                            .font(.caption)
-                            .foregroundStyle(Pen.inkFaded)
-                    }
-                    Spacer()
-                }
-                .padding(.vertical, 2)
-
-                Button("Manage Subscription") {
-                    showManageSubscriptions = true
-                }
-            } else {
-                HStack(spacing: 10) {
-                    Image(systemName: "sparkles")
-                        .foregroundStyle(Pen.inkAccent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Penpal Free")
-                            .font(.subheadline.weight(.semibold))
-                        Text("\(penpalStore.remainingFreeStudioToday) of \(PenpalStore.freeDailyStudioLimit) free Studio creations left today")
-                            .font(.caption)
-                            .foregroundStyle(Pen.inkFaded)
-                    }
-                    Spacer()
-                }
-                .padding(.vertical, 2)
-
-                Button {
-                    showPaywall = true
-                } label: {
-                    Label("Upgrade to Penpal Pro", systemImage: "sparkles")
+            HStack(spacing: 10) {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(Pen.inkAccent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(penpalStore.creditBalance) Studio credits")
                         .font(.subheadline.weight(.semibold))
+                    Text("\(penpalStore.remainingFreeStudioToday) of \(PenpalStore.freeDailyStudioLimit) free Studio creations left today")
+                        .font(.caption)
+                        .foregroundStyle(Pen.inkFaded)
                 }
+                Spacer()
+            }
+            .padding(.vertical, 2)
+
+            Button {
+                showPaywall = true
+            } label: {
+                Label("Buy Studio Credit Pack", systemImage: "sparkles")
+                    .font(.subheadline.weight(.semibold))
             }
 
-            Button("Restore Purchases") {
+            Button("Refresh credit balance") {
                 Task {
-                    let restored = await penpalStore.restorePurchases()
+                    await penpalStore.refreshCreditBalance()
                     onStatus(
-                        restored
-                            ? "Penpal Pro restored."
-                            : "No active Penpal Pro subscription found for this Apple Account."
+                        penpalStore.serverRemainingStudio == nil
+                            ? "Couldn’t refresh your balance. Check your connection and try again."
+                            : "Credit balance refreshed."
                     )
                 }
             }
-
-            #if DEBUG
-            Toggle("Simulate Penpal Pro (Debug)", isOn: $penpalStore.debugForcePro)
-            #endif
         } header: {
-            Label("Subscription", systemImage: "creditcard")
+            Label("AI Credits", systemImage: "creditcard")
         } footer: {
-            Text("Penpal writing, math solving, handwriting training, and your notebook stay free. Penpal Pro unlocks unlimited Ink Illustrations, Photo Tracing, Interactive Blocks, Page Arranger, and Photo Page Import.")
+            Text("Your notebook, on-device math, and core writing stay free. You get two Studio creations each UTC day. Purchased credits do not expire and are used for extra Studio tools.")
         }
 
         // PEN-04 — verification health, stated plainly. If answers are going
@@ -802,7 +777,7 @@ struct PenpalSettingsView: View {
         } header: {
             Label("Brain", systemImage: "brain.head.profile")
         } footer: {
-            Text("Penpal reads your handwriting on-device and sends only the prompts or photos you submit to Google Gemini via Penpal's server. When turned off, instant on-device math still works offline.")
+            Text("Penpal reads handwriting on-device. Cloud requests send only what you submit and relevant context to Penpal's server and Google Gemini. A pseudonymous Apple app transaction goes to Penpal's server for usage limits, not Gemini. Dictation uses Apple Speech. When Cloud AI is off, on-device math still works offline.")
         }
 
         Section {
@@ -904,10 +879,20 @@ struct PenpalSettingsView: View {
             } label: {
                 Label("Privacy & AI Data", systemImage: "hand.raised")
             }
+            if let privacyURL = PenpalLegalLinks.privacyPolicyURL {
+                Link(destination: privacyURL) {
+                    Label("Privacy Policy", systemImage: "doc.text")
+                }
+            }
             Button {
                 showReportIssue = true
             } label: {
                 Label("Report an AI Output", systemImage: "flag")
+            }
+            if let supportURL = PenpalLegalLinks.supportURL(subject: "Penpal support") {
+                Link(destination: supportURL) {
+                    Label("Contact Support", systemImage: "envelope")
+                }
             }
             LabeledContent("Version", value: Self.appVersionLabel)
         } header: {

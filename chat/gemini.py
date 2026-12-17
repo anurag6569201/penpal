@@ -116,6 +116,17 @@ def _client() -> genai.Client:
         )
 
 
+def _thinking_level_for_budget(budget: int) -> types.ThinkingLevel:
+    """Map the legacy token budget to Gemini 3's supported effort levels."""
+    if budget <= 0:
+        return types.ThinkingLevel.MINIMAL
+    if budget <= 512:
+        return types.ThinkingLevel.LOW
+    if budget <= 2048:
+        return types.ThinkingLevel.MEDIUM
+    return types.ThinkingLevel.HIGH
+
+
 # The model occasionally leaks its own stage directions onto the page —
 # "(45 words, plain):", "(under 45 words)", "(keep it short):" — despite the
 # prompt. These are meta about the reply, never part of it.
@@ -216,7 +227,6 @@ def transcribe_math(image_bytes: bytes, mime_type: str = "image/png") -> str:
             config=types.GenerateContentConfig(
                 system_instruction=MATH_VISION_PROMPT,
                 # Transcription is not a creative task.
-                temperature=0.0,
                 # Headroom for thinking-model reasoning tokens (see the
                 # companion call) — 180 returned empty transcriptions on
                 # gemini-2.5+/3.x models.
@@ -226,6 +236,7 @@ def transcribe_math(image_bytes: bytes, mime_type: str = "image/png") -> str:
     except Exception as exc:  # noqa: BLE001 — surface as API error
         logger.exception("Gemini math transcription failed")
         raise GeminiError(str(exc)) from exc
+
 
     _account(settings.GEMINI_MODEL, response)
     text = _extract_text(response).strip()
@@ -495,7 +506,6 @@ def _verify_math(
     )
     base = dict(
         system_instruction=MATH_VERIFIER_PROMPT,
-        temperature=0.0,
         max_output_tokens=1500,
         response_mime_type="application/json",
     )
@@ -505,7 +515,7 @@ def _verify_math(
             contents=contents,
             config=types.GenerateContentConfig(
                 **base,
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
             ),
         )
     except Exception as exc:  # noqa: BLE001 — model may not accept the knobs
@@ -516,7 +526,6 @@ def _verify_math(
             contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=MATH_VERIFIER_PROMPT,
-                temperature=0.0,
                 max_output_tokens=1500,
             ),
         )
@@ -570,8 +579,6 @@ def _run_math_pipeline(
             contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
-                temperature=0.0,  # math is not a creative task
-                top_p=0.95,
                 # Long enough for a full page of multi-part working — on
                 # thinking models this budget also feeds the reasoning.
                 max_output_tokens=route.max_output_tokens,
@@ -629,8 +636,6 @@ def _run_math_pipeline(
             contents=retry_contents,
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
-                temperature=0.0,
-                top_p=0.95,
                 max_output_tokens=2000,
             ),
         )
@@ -1023,14 +1028,12 @@ def solve_worksheet(
             contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
-                temperature=0.0,
-                top_p=0.95,
                 max_output_tokens=16_000,
                 response_mime_type="application/json",
                 # An unset budget lets hidden reasoning consume the whole
                 # allowance and return empty or truncated JSON:
                 # solving every problem on a page is long output AND real reasoning.
-                thinking_config=types.ThinkingConfig(thinking_budget=2048),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MEDIUM),
             ),
         )
     except Exception as exc:  # noqa: BLE001
@@ -1119,14 +1122,12 @@ def import_page(image_bytes: bytes, mime_type: str = "image/png") -> list[dict[s
             contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=IMPORT_SYSTEM_PROMPT,
-                temperature=0.0,
-                top_p=0.95,
                 max_output_tokens=16_000,
                 response_mime_type="application/json",
                 # An unset budget lets hidden reasoning consume the whole
                 # allowance and return empty or truncated JSON:
                 # transcription is mechanical; the budget belongs to the text.
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
             ),
         )
     except Exception as exc:  # noqa: BLE001
@@ -1234,8 +1235,6 @@ def _illustrate_plan(message: str, quality: str = "quick") -> dict[str, Any]:
                 parts=[types.Part.from_text(text=message[:4000])],
             )],
             system_instruction=ILLUSTRATOR_SYSTEM_PROMPT,
-            temperature=0.35,
-            top_p=0.9,
             # A stroke plan is hundreds of coordinate pairs — one of the
             # longest outputs we ask for, and 8k was not enough for a
             # detailed figure.
@@ -1245,7 +1244,7 @@ def _illustrate_plan(message: str, quality: str = "quick") -> dict[str, Any]:
             # thinking-class model spends the whole budget deliberating and
             # returns a few hundred characters of half-finished JSON —
             # exactly the "no JSON object found in 462 chars" failure.
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
+            thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("Illustration planning failed")
@@ -1284,15 +1283,13 @@ def _gate_illustration(message: str, quality: str) -> dict[str, Any]:
             ],
             config=types.GenerateContentConfig(
                 system_instruction=illustrator_trace_gate_prompt(quality),
-                temperature=0.2,
-                top_p=0.9,
                 # Labelled-diagram image prompts need room; 800 truncates mid-JSON.
                 max_output_tokens=2048,
                 response_mime_type="application/json",
                 # An unset budget lets hidden reasoning consume the whole
                 # allowance and return empty or truncated JSON:
                 # a short safety judgement.
-                thinking_config=types.ThinkingConfig(thinking_budget=512),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
             ),
         )
     except Exception as exc:  # noqa: BLE001
@@ -1381,12 +1378,12 @@ def generate_reference_image(
     if quality == "detailed":
         model = (
             getattr(settings, "GEMINI_DETAILED_IMAGE_MODEL", "")
-            or "gemini-3-pro-image"
+            or "gemini-3.1-flash-lite-image"
         ).strip()
     else:
         model = (
             getattr(settings, "GEMINI_IMAGE_MODEL", "")
-            or "gemini-3.1-flash-image"
+            or "gemini-3.1-flash-lite-image"
         ).strip()
     client = _client()
     config: dict[str, Any] = {
@@ -1400,7 +1397,7 @@ def generate_reference_image(
     )
     # On Cloudflare Python Workers (Pyodide), decoding and skeletonizing a 2K
     # (2048x2048) PNG exceeds the Worker isolate CPU budget (error 1102); keep
-    # the premium `gemini-3-pro-image` model for `detailed` at 1K on emscripten.
+    # every quality profile at 1K on emscripten.
     if quality == "detailed" and sys.platform != "emscripten":
         config["image_config"] = types.ImageConfig(
             aspect_ratio=aspect_ratio, image_size="2K"
@@ -1613,14 +1610,12 @@ def language_turn(
             contents=_build_contents(history, message[:4000]),
             config=types.GenerateContentConfig(
                 system_instruction=language_partner_prompt(language),
-                temperature=0.45,
-                top_p=0.9,
                 max_output_tokens=3000,
                 response_mime_type="application/json",
                 # An unset budget lets hidden reasoning consume the whole
                 # allowance and return empty or truncated JSON:
                 # a reply plus a correction judgement.
-                thinking_config=types.ThinkingConfig(thinking_budget=1024),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MEDIUM),
             ),
         )
     except Exception as exc:  # noqa: BLE001
@@ -1666,14 +1661,12 @@ def debate_turn(
             contents=_build_contents(history, message[:4000]),
             config=types.GenerateContentConfig(
                 system_instruction=DEBATE_SYSTEM_PROMPT,
-                temperature=0.55,
-                top_p=0.9,
                 max_output_tokens=3000,
                 response_mime_type="application/json",
                 # An unset budget lets hidden reasoning consume the whole
                 # allowance and return empty or truncated JSON:
                 # a counterpoint needs some deliberation.
-                thinking_config=types.ThinkingConfig(thinking_budget=1024),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MEDIUM),
             ),
         )
     except Exception as exc:  # noqa: BLE001
@@ -1717,13 +1710,12 @@ def _classify_vision(
             )],
             config=types.GenerateContentConfig(
                 system_instruction=VISION_CLASSIFIER_PROMPT,
-                temperature=0.0,
                 max_output_tokens=400,
                 response_mime_type="application/json",
                 # An unset budget lets hidden reasoning consume the whole
                 # allowance and return empty or truncated JSON:
                 # a one-word classifier; 400 tokens leaves nothing to think with.
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
             ),
         )
         _account(model, response)
@@ -1821,13 +1813,11 @@ def vision_turn(
                 contents=_vision_contents(image_part, prompt, history),
                 config=types.GenerateContentConfig(
                     system_instruction=system_prompt,
-                    temperature=0.5,
-                    top_p=0.9,
                     max_output_tokens=2500,
                     # An unset budget lets hidden reasoning consume the whole
                     # allowance and return empty or truncated JSON:
                     # reads an image then answers.
-                    thinking_config=types.ThinkingConfig(thinking_budget=1024),
+                    thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MEDIUM),
                 ),
             )
         except Exception as exc:  # noqa: BLE001
@@ -1855,11 +1845,9 @@ def vision_turn(
             contents=_vision_contents(image_part, prompt, history),
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
-                temperature=0.45 if capability == "language" else 0.55,
-                top_p=0.9,
                 max_output_tokens=3000,
                 response_mime_type="application/json",
-                thinking_config=types.ThinkingConfig(thinking_budget=1024),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MEDIUM),
             ),
         )
     except Exception as exc:  # noqa: BLE001
@@ -1899,10 +1887,9 @@ def _verify_worksheet(client, image_part, prompt_part, system_prompt,
             ])],
             config=types.GenerateContentConfig(
                 system_instruction=WORKSHEET_VERIFIER_PROMPT,
-                temperature=0.0,
                 max_output_tokens=2000,
                 response_mime_type="application/json",
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
             ),
         )
         _account(settings.GEMINI_MODEL, response)
@@ -1934,10 +1921,9 @@ def _verify_worksheet(client, image_part, prompt_part, system_prompt,
             contents=retry,
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
-                temperature=0.0,
                 max_output_tokens=16_000,
                 response_mime_type="application/json",
-                thinking_config=types.ThinkingConfig(thinking_budget=2048),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MEDIUM),
             ),
         )
         _account(settings.GEMINI_MODEL, response)
@@ -2000,13 +1986,12 @@ def grade_working(
                                     parts=[image_part, prompt_part])],
             config=types.GenerateContentConfig(
                 system_instruction=GRADER_SYSTEM_PROMPT,
-                temperature=0.0,
                 max_output_tokens=4000,
                 response_mime_type="application/json",
                 # An unset budget lets hidden reasoning consume the whole
                 # allowance and return empty or truncated JSON:
                 # judges each step of the working.
-                thinking_config=types.ThinkingConfig(thinking_budget=1024),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MEDIUM),
             ),
         )
     except Exception as exc:  # noqa: BLE001
@@ -2087,10 +2072,9 @@ def _confirm_error(client, image_part, result: dict[str, Any]) -> dict[str, Any]
                     "an error. Respond with ONLY JSON, no fences: "
                     '{"real": true|false, "reason": "<under 15 words>"}'
                 ),
-                temperature=0.0,
                 max_output_tokens=800,
                 response_mime_type="application/json",
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
             ),
         )
         _account(settings.GEMINI_MODEL, response)
@@ -2155,8 +2139,6 @@ def stream_math_reply(
             contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
-                temperature=0.0,
-                top_p=0.95,
                 max_output_tokens=route.max_output_tokens,
             ),
         )
@@ -2210,7 +2192,6 @@ def stream_math_reply(
             ],
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
-                temperature=0.0,
                 max_output_tokens=4000,
             ),
         )
@@ -2268,13 +2249,12 @@ def practice_problem(
                 ),
                 # A little warmth here: identical practice problems every time
                 # would be recognisable rather than instructive.
-                temperature=0.6,
                 max_output_tokens=2000,
                 response_mime_type="application/json",
                 # An unset budget lets hidden reasoning consume the whole
                 # allowance and return empty or truncated JSON:
                 # writes one short problem.
-                thinking_config=types.ThinkingConfig(thinking_budget=512),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
             ),
         )
     except Exception as exc:  # noqa: BLE001
@@ -2509,7 +2489,8 @@ def _clean_interactive_result(raw: Any, max_height: int = 0) -> dict[str, Any]:
 # Retry ladder for interactive builds. Truncation is the dominant failure —
 # the model spends the allowance on hidden reasoning plus a large single-file
 # app and never reaches the closing brace — so each retry buys output room and
-# takes it back from thinking. gemini-2.5-flash caps output at 65,535 tokens;
+# takes it back from thinking. Gemini 3.5 Flash-Lite supports up to 64,000
+# output tokens in the current generation API;
 # `_generate` clamps automatically if a configured model allows less.
 _INTERACTIVE_BUDGETS = (
     {"max_output_tokens": 32_000, "thinking_budget": 2048},
@@ -2594,13 +2575,12 @@ def _review_interactive_candidate(
                     )],
                 )],
                 system_instruction=INTERACTIVE_REVIEW_PROMPT,
-                temperature=0.0,
                 max_output_tokens=4000,
                 response_mime_type="application/json",
                 # The review is tiny and deterministic. Disabling visible
                 # thinking prevents the model consuming its whole response
                 # budget before emitting the verdict.
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
             )
             _account(settings.GEMINI_MODEL, response)
             raw = _parse_json_block(_extract_text(response), repair_truncated=True)
@@ -2674,8 +2654,6 @@ def generate_interactive_block(
                 settings.GEMINI_MODEL,
                 contents,
                 system_instruction=INTERACTIVE_SYSTEM_PROMPT,
-                temperature=0.35 if attempt == 0 else 0.2,
-                top_p=0.9,
                 # Thinking-class Gemini models spend this same budget on
                 # hidden reasoning. A complex app can otherwise consume the
                 # whole allowance before emitting the first JSON token, so
@@ -2683,7 +2661,7 @@ def generate_interactive_block(
                 max_output_tokens=budget["max_output_tokens"],
                 response_mime_type="application/json",
                 thinking_config=types.ThinkingConfig(
-                    thinking_budget=budget["thinking_budget"]),
+                    thinking_level=_thinking_level_for_budget(budget["thinking_budget"])),
             )
             _account(settings.GEMINI_MODEL, response)
             text = _extract_text(response)
@@ -2827,12 +2805,10 @@ def repair_interactive_block(
                 system_instruction=(
                     INTERACTIVE_SYSTEM_PROMPT + "\n\n" + INTERACTIVE_REPAIR_PROMPT
                 ),
-                temperature=0.15,
-                top_p=0.85,
                 max_output_tokens=budget["max_output_tokens"],
                 response_mime_type="application/json",
                 thinking_config=types.ThinkingConfig(
-                    thinking_budget=min(3072, budget["thinking_budget"] + 1024)),
+                    thinking_level=_thinking_level_for_budget(min(3072, budget["thinking_budget"] + 1024))),
             )
             _account(settings.GEMINI_MODEL, response)
             text = _extract_text(response)
@@ -2936,8 +2912,6 @@ def generate_reply(
             config=types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 # Conversation needs life.
-                temperature=0.9,
-                top_p=0.95,
                 # Generous ON PURPOSE. Thinking-class models (gemini-2.5+ /
                 # 3.x) spend output tokens on internal reasoning BEFORE the
                 # visible text; a tight cap (this was 220) returns an EMPTY
@@ -2977,10 +2951,11 @@ _ARRANGER_BLOCKS = {"ink", "diagram", "interactive", "table", "checklist"}
 _ARRANGER_SPANS = {"full", "half", "third"}
 _ARRANGER_ADJACENCY = {"below", "beside"}
 
-# A page is a page. These caps bound cost and stop the planner turning one
-# idea into a wall of fragments.
-_ARRANGER_MAX_SECTIONS = 7
-_ARRANGER_MAX_INTERACTIVE = 2
+# Credit-pack pricing needs a hard ceiling on one arrangement's model fan-out.
+# Four sections and one interactive block preserve the whole-page workflow
+# while keeping the worst-case request inside its 200-credit reservation.
+_ARRANGER_MAX_SECTIONS = 4
+_ARRANGER_MAX_INTERACTIVE = 1
 # Sections run concurrently; an interactive build is the slow one, so the
 # pool only needs to cover a realistic page.
 _ARRANGER_WORKERS = 6
@@ -3104,12 +3079,11 @@ def plan_page(
                 settings.GEMINI_MODEL,
                 contents,
                 system_instruction=ARRANGER_SYSTEM_PROMPT,
-                temperature=0.4 if attempt == 0 else 0.2,
                 max_output_tokens=8_000,
                 response_mime_type="application/json",
                 # Planning is short and structural. Spending the budget on
                 # visible reasoning is what empties the response.
-                thinking_config=types.ThinkingConfig(thinking_budget=1024),
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MEDIUM),
             )
             _account(settings.GEMINI_MODEL, response)
             text = _extract_text(response)
@@ -3213,8 +3187,6 @@ def _generate_structured_block_text(prompt: str, block: str, language: str = "")
             contents=_build_contents(None, prompt[:4000]),
             config=types.GenerateContentConfig(
                 system_instruction=sys_instruction,
-                temperature=0.35,
-                top_p=0.9,
                 max_output_tokens=2048,
             ),
         )
